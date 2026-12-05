@@ -892,7 +892,8 @@
     "ai-server",
     "freetoken",
     "llama.cpp",
-    "muse-glimmer"
+    "strata",
+    "qwen4"
   ],
   "templating": {
     "list": [
