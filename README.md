@@ -18,9 +18,16 @@ environment or an operating-system secret manager.
 - `swebench/`: reproducible SWE-bench launcher and configuration files.
 - `research/`: benchmark summaries and design notes.
 
+## Recent Research
+
+- [Qwen4-35B-A3B on one RTX 3090](research/qwen4-35b-a3b-single-3090-512k-2026-12-05.md):
+  512K capacity and speed measurements, earlier llamAmpere comparisons, and
+  the decision to keep Flash-Next while replacing the GPU 2 Qwen3.8 service.
+  The experimental Qwen4 deployment is not included in the public installer.
+
 ## Hardware Profiles
 
-The canonical operational profile targets the three-GPU RTX 3090 host:
+The shipped operational templates target the three-GPU RTX 3090 host:
 
 - `atx-dual`: two independent llamAmpere Qwen replicas on physical GPUs 1 and
   2, with Muse on GPU 0 and the authenticated gateway on port 8088.
