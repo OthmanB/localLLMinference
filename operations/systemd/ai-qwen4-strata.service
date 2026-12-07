@@ -1,0 +1,32 @@
+[Unit]
+Description=Private Qwen4-35B-A3B IQ4_XS Strata/DFlash2, four 512K slots
+Wants=network-online.target nvidia-persistenced.service
+Wants=ai-qwen4-strata-gateway.service ai-qwen4-strata-metrics.service ai-qwen4-strata-monitor@0.service ai-qwen4-strata-monitor@1.service
+After=network-online.target nvidia-persistenced.service nvidia-qwen3.8-gpu0-policy.service
+Requires=nvidia-qwen3.8-gpu0-policy.service
+Conflicts=ai-qwen3.8-vllm-tp2.service llama-qwen3.8-q4-native.service
+Before=ai-qwen4-strata-gateway.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=michel
+Group=michel
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/home/michel/LLMs-tests/localLLMinference
+LoadCredential=run-config:/etc/ai-server/ai-qwen4-strata.json
+ExecStart=/home/michel/LLMs-tests/rtx5090-qwen4-bench/production-venv/bin/python /home/michel/LLMs-tests/rtx5090-qwen4-bench/strata/terminal/serve/server.py --engine strata --config %d/run-config --host 127.0.0.1 --port 18081 --no-fit-max-tokens --max-queue 4 --queue-timeout 600
+ExecStartPost=/home/michel/LLMs-tests/rtx5090-qwen4-bench/production-venv/bin/python /home/michel/LLMs-tests/localLLMinference/tools/qwen4_strata_live_validation.py --mode backend
+CPUAffinity=0-7
+MemorySwapMax=0
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=90
+KillMode=control-group
+LimitNOFILE=1048576
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

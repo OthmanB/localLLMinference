@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -19,17 +20,21 @@ from ai_cost_accounting import (
     trapezoid_energy_joules,
 )
 from ai_metrics_exporter import (
+    backend_health_url,
     bucket_points,
     cached_input_mode,
     gateway_metrics_lines,
+    json_subtree_match,
     MetricsState,
     nvidia_metrics,
     parse_gateway_metrics,
     parse_freetoken_stats,
     parse_llama_metrics,
+    parse_strata_metrics,
     parse_vllm_metrics,
     retain_nonzero_rate,
     validate_backend_gpu_ownership,
+    validate_backend_metrics_format,
 )
 from ai_cpu_power_profiler import (
     CpuPowerProfiler,
@@ -619,6 +624,351 @@ class MultiGpuExporterTest(unittest.TestCase):
         self.assertIn('ai_serving_profile_info{profile="unknown"} 1', body)
         self.assertNotIn("flash_next_262k", body)
         self.assertNotIn("qwen3.8-27b-q4-gpukv192", body)
+
+
+class StrataMetricsTest(unittest.TestCase):
+    MODEL = "qwen4-35b-a3b-q4-strata-native"
+
+    def strata_metrics(self, prefill_rate=512.4, decode_rate=40.6) -> str:
+        return "\n".join(
+            [
+                "# HELP llamacpp:prompt_tokens_total Prompt tokens read",
+                "# TYPE llamacpp:prompt_tokens_total counter",
+                "llamacpp:prompt_tokens_total 48213",
+                "# HELP llamacpp:prompt_tokens_cached_total Prompt tokens the conversation cache already held",
+                "# TYPE llamacpp:prompt_tokens_cached_total counter",
+                "llamacpp:prompt_tokens_cached_total 12000",
+                "# HELP llamacpp:prompt_seconds_total Prompt read time",
+                "# TYPE llamacpp:prompt_seconds_total counter",
+                "llamacpp:prompt_seconds_total 30.5",
+                "# HELP llamacpp:tokens_predicted_total Tokens generated",
+                "# TYPE llamacpp:tokens_predicted_total counter",
+                "llamacpp:tokens_predicted_total 812",
+                "# HELP llamacpp:tokens_predicted_seconds_total Generation time",
+                "# TYPE llamacpp:tokens_predicted_seconds_total counter",
+                "llamacpp:tokens_predicted_seconds_total 41.2",
+                "# HELP llamacpp:prompt_tokens_seconds Average prompt read throughput in tokens/s, since the last scrape",
+                "# TYPE llamacpp:prompt_tokens_seconds gauge",
+                f"llamacpp:prompt_tokens_seconds {prefill_rate}",
+                "# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s, since the last scrape",
+                "# TYPE llamacpp:predicted_tokens_seconds gauge",
+                f"llamacpp:predicted_tokens_seconds {decode_rate}",
+                "# HELP llamacpp:requests_processing Requests running",
+                "# TYPE llamacpp:requests_processing gauge",
+                "llamacpp:requests_processing 2",
+                "# HELP llamacpp:requests_deferred Requests waiting their turn",
+                "# TYPE llamacpp:requests_deferred gauge",
+                "llamacpp:requests_deferred 1",
+                "# HELP strata:requests_total Requests finished",
+                "# TYPE strata:requests_total counter",
+                "strata:requests_total 9",
+                "# HELP strata:drafts_offered_total Speculative draft tokens offered",
+                "# TYPE strata:drafts_offered_total counter",
+                "strata:drafts_offered_total 500",
+                "# HELP strata:drafts_accepted_total Speculative draft tokens accepted",
+                "# TYPE strata:drafts_accepted_total counter",
+                "strata:drafts_accepted_total 430",
+                "# HELP strata:model_loaded 1 while the model is loaded",
+                "# TYPE strata:model_loaded gauge",
+                "strata:model_loaded 1",
+            ]
+        )
+
+    def labels(self) -> dict[str, str]:
+        return {"host_id": "test", "model": self.MODEL, "gpu": "0", "gpu_uuid": "gpu-0"}
+
+    def backend(self, **overrides: object) -> dict[str, object]:
+        backend: dict[str, object] = {
+            "url": "http://127.0.0.1:18081/metrics/prometheus",
+            "model": self.MODEL,
+            "gpus": ["0", "1"],
+            "runtime": "strata",
+            "metrics_format": "strata",
+            "cached_input_mode": "observed",
+        }
+        backend.update(overrides)
+        return backend
+
+    def scrape_body(
+        self,
+        health: str | None = None,
+        *,
+        health_error: bool = False,
+        backends: dict[str, dict[str, object]] | None = None,
+    ) -> str:
+        llama_metrics = "\n".join(
+            [
+                "llamacpp:requests_processing 0",
+                "llamacpp:prompt_tokens_total 10",
+                "llamacpp:prompt_tokens_cached_total 7",
+                "llamacpp:tokens_predicted_total 20",
+            ]
+        )
+        if backends is None:
+            backends = {
+                "qwen4_strata": self.backend(
+                    health_json={
+                        "loaded": True,
+                        "model": self.MODEL,
+                        "context": {"native": 524288},
+                        "concurrency": {"serving": 4},
+                    }
+                ),
+                "qwen_atx_gpu2": {
+                    "url": "http://127.0.0.1:8081/metrics",
+                    "model": "qwen3.8-27b-atx-iq4xs-m-262144-gpu2",
+                    "gpus": ["2"],
+                    "runtime": "llamAmpere",
+                    "cached_input_mode": "unobserved",
+                },
+            }
+
+        def fetch(url: str) -> str:
+            if url == "http://127.0.0.1:18081/metrics/prometheus":
+                return self.strata_metrics()
+            if url == "http://127.0.0.1:18081/v1/status":
+                if health_error:
+                    raise OSError("health endpoint unreachable")
+                return health
+            if url == "http://127.0.0.1:8081/metrics":
+                return llama_metrics
+            raise AssertionError(f"unexpected fetch of {url}")
+
+        gpus = [
+            {
+                "gpu": str(index),
+                "gpu_uuid": f"gpu-{index}",
+                "name": "3090",
+                "power_limit_watts": 300,
+                "power_watts": 20,
+                "utilization_percent": 0,
+                "temperature_celsius": 40,
+                "memory_used_bytes": 1,
+                "memory_total_bytes": 2,
+            }
+            for index in range(3)
+        ]
+        with patch.dict("os.environ", {"AI_SERVING_PROFILE": "qwen4-strata-512k"}), patch(
+            "ai_metrics_exporter.read_nvidia_gpus", return_value=gpus
+        ), patch("ai_metrics_exporter.fetch_metrics", side_effect=fetch), patch(
+            "ai_metrics_exporter.read_cpu_profiler", return_value=None
+        ), patch("ai_metrics_exporter.read_proc_stat_cpu", return_value=None):
+            state = MetricsState(backends, CostAccounting.disabled())
+        return state.get()
+
+    def test_strata_parser_normalizes_disjoint_prompt_and_cache_counters(self) -> None:
+        output, observation = parse_strata_metrics(self.strata_metrics(), self.labels(), set())
+        self.assertEqual(
+            observation,
+            {
+                "prompt_tokens": 48213.0,
+                "cached_prompt_tokens": 12000.0,
+                "completion_tokens": 812.0,
+                "requests_active": 2.0,
+            },
+        )
+        suffix = '{host_id="test",model="qwen4-35b-a3b-q4-strata-native",gpu="0",gpu_uuid="gpu-0",runtime="strata"}'
+        # The runtime's read counter already excludes the cached prefix, so it
+        # maps through verbatim instead of being summed with the cache.
+        self.assertIn(f"ai_model_prompt_tokens_total{suffix} 48213.0", output)
+        self.assertIn(f"ai_model_cached_prompt_tokens_total{suffix} 12000.0", output)
+        self.assertIn(f"ai_model_completion_tokens_total{suffix} 812.0", output)
+        self.assertIn(f"ai_model_requests_active{suffix} 2.0", output)
+        self.assertIn(f"ai_model_requests_completed_total{suffix} 9.0", output)
+        self.assertIn(f"ai_model_prefill_tokens_per_second{suffix} 512.4", output)
+        self.assertIn(f"ai_model_decode_tokens_per_second{suffix} 40.6", output)
+        # The runtime's own counters stay available under their original names.
+        self.assertIn(f"llamacpp:prompt_tokens_total{suffix} 48213", output)
+        self.assertIn(f"strata:requests_total{suffix} 9", output)
+
+    def test_strata_rate_gauges_hold_plateau_while_idle(self) -> None:
+        state: dict[str, float] = {}
+        labels = self.labels()
+        parse_strata_metrics(self.strata_metrics(), labels, set(), state)
+        idle, _ = parse_strata_metrics(
+            self.strata_metrics(prefill_rate=0, decode_rate=0), labels, set(), state
+        )
+        self.assertTrue(
+            all(
+                line.endswith(" 512.4")
+                for line in idle
+                if line.startswith("ai_model_prefill_tokens_per_second{")
+            )
+        )
+        self.assertTrue(
+            all(
+                line.endswith(" 40.6")
+                for line in idle
+                if line.startswith("ai_model_decode_tokens_per_second{")
+            )
+        )
+        raw = [line for line in idle if line.startswith("llamacpp:predicted_tokens_seconds{")]
+        self.assertTrue(all(line.endswith(" 0") for line in raw))
+
+    def test_strata_unobserved_cache_mode_suppresses_cached_counter(self) -> None:
+        output, observation = parse_strata_metrics(
+            "llamacpp:prompt_tokens_total 10\nllamacpp:prompt_tokens_cached_total 7",
+            {"model": "qwen", "gpu_uuid": "gpu-1"},
+            set(),
+            cached_input_mode="unobserved",
+        )
+        self.assertEqual(observation["prompt_tokens"], 10.0)
+        self.assertEqual(observation["cached_prompt_tokens"], 0.0)
+        self.assertFalse(any(line.startswith("ai_model_cached_prompt_tokens_total") for line in output))
+
+    def test_loaded_health_gives_backend_up_and_normalized_counters(self) -> None:
+        health = json.dumps(
+            {
+                "loaded": True,
+                "model": self.MODEL,
+                "context": {"native": 524288, "max_positions": 524288},
+                "concurrency": {"serving": 4, "requested": 4},
+            }
+        )
+        body = self.scrape_body(health)
+        self.assertIn(f'ai_backend_up{{backend="qwen4_strata",model="{self.MODEL}"}} 1', body)
+        self.assertIn(
+            'ai_backend_up{backend="qwen_atx_gpu2",model="qwen3.8-27b-atx-iq4xs-m-262144-gpu2"} 1',
+            body,
+        )
+        labels = f'host_id="unconfigured",model="{self.MODEL}",gpu="0",gpu_uuid="gpu-0"'
+        strata_labels = f'{labels},runtime="strata"'
+        self.assertIn(f"ai_model_up{{{labels}}} 1", body)
+        self.assertIn(f"ai_model_prompt_tokens_total{{{strata_labels}}} 48213.0", body)
+        self.assertIn(f"ai_model_cached_prompt_tokens_total{{{strata_labels}}} 12000.0", body)
+        self.assertIn(f"ai_model_completion_tokens_total{{{strata_labels}}} 812.0", body)
+        self.assertIn(f"ai_model_requests_completed_total{{{strata_labels}}} 9.0", body)
+        self.assertIn(f"ai_model_decode_tokens_per_second{{{strata_labels}}} 40.6", body)
+        # The legacy backend without health_json keeps status-code readiness.
+        atx_labels = (
+            'host_id="unconfigured",model="qwen3.8-27b-atx-iq4xs-m-262144-gpu2",gpu="2",gpu_uuid="gpu-2"'
+        )
+        self.assertIn(f"ai_model_prompt_tokens_total{{{atx_labels}}} 10.0", body)
+        self.assertNotIn('ai_model_cached_prompt_tokens_total{host_id="unconfigured",model="qwen3.8-27b-atx', body)
+
+    def test_mismatched_or_unloaded_health_gives_backend_down_without_scrape_error(self) -> None:
+        scenarios = [
+            (
+                "loaded=1 instead of true",
+                json.dumps(
+                    {
+                        "loaded": 1,
+                        "model": self.MODEL,
+                        "context": {"native": 524288},
+                        "concurrency": {"serving": 4},
+                    }
+                ),
+                False,
+            ),
+            (
+                "wrong model",
+                json.dumps(
+                    {
+                        "loaded": True,
+                        "model": "other-model",
+                        "context": {"native": 524288},
+                        "concurrency": {"serving": 4},
+                    }
+                ),
+                False,
+            ),
+            (
+                "string instead of int",
+                json.dumps(
+                    {
+                        "loaded": True,
+                        "model": self.MODEL,
+                        "context": {"native": 524288},
+                        "concurrency": {"serving": "4"},
+                    }
+                ),
+                False,
+            ),
+            (
+                "wrong nested context",
+                json.dumps(
+                    {
+                        "loaded": True,
+                        "model": self.MODEL,
+                        "context": {"native": 262144},
+                        "concurrency": {"serving": 4},
+                    }
+                ),
+                False,
+            ),
+            ("malformed JSON", "{not json", False),
+            ("health endpoint unreachable", None, True),
+        ]
+        for name, health, health_error in scenarios:
+            with self.subTest(scenario=name):
+                body = self.scrape_body(health, health_error=health_error)
+                self.assertIn(f'ai_backend_up{{backend="qwen4_strata",model="{self.MODEL}"}} 0', body)
+                labels = f'host_id="unconfigured",model="{self.MODEL}",gpu="0",gpu_uuid="gpu-0"'
+                self.assertIn(f"ai_model_up{{{labels}}} 1", body)
+                self.assertIn(f"ai_model_scrape_error{{{labels}}} 0", body)
+
+    def test_metrics_format_strata_ignores_runtime_label(self) -> None:
+        body = self.scrape_body(None, backends={"qwen4_strata": self.backend(runtime="vllm")})
+        # The configured runtime field says "vllm", but the exported label is
+        # the honest runtime: the Strata parser emits runtime="strata".
+        labels = f'host_id="unconfigured",model="{self.MODEL}",gpu="0",gpu_uuid="gpu-0",runtime="strata"'
+        self.assertIn(f"ai_model_prompt_tokens_total{{{labels}}} 48213.0", body)
+        self.assertIn(f"ai_model_requests_completed_total{{{labels}}} 9.0", body)
+
+    def test_strata_runtime_without_metrics_format_keeps_llama_parser(self) -> None:
+        body = self.scrape_body(
+            None, backends={"flash_iq3s_512k": self.backend(runtime="Strata", metrics_format=None)}
+        )
+        labels = f'host_id="unconfigured",model="{self.MODEL}",gpu="0",gpu_uuid="gpu-0"'
+        # Raw passthrough and llama-style normalization, but no Strata-only
+        # completed-request counter: the llama parser still owns this backend.
+        self.assertIn(f"llamacpp:prompt_tokens_total{{{labels}}} 48213", body)
+        self.assertIn(f"ai_model_prompt_tokens_total{{{labels}}} 48213.0", body)
+        self.assertIn(f"ai_model_cached_prompt_tokens_total{{{labels}}} 12000.0", body)
+        self.assertNotIn("ai_model_requests_completed_total", body)
+
+    def test_unsupported_metrics_format_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported metrics_format"):
+            validate_backend_metrics_format({"backend": {"gpus": ["0"], "metrics_format": "vllm"}})
+
+    def test_backend_health_url_resolution(self) -> None:
+        backend = {"url": "http://127.0.0.1:18081/metrics/prometheus", "gpus": ["0"]}
+        self.assertEqual(backend_health_url(backend), "http://127.0.0.1:18081/v1/status")
+        self.assertEqual(
+            backend_health_url({**backend, "health_path": "/readyz"}),
+            "http://127.0.0.1:18081/readyz",
+        )
+        self.assertEqual(
+            backend_health_url({**backend, "health_url": "http://127.0.0.1:9999/v1/status"}),
+            "http://127.0.0.1:9999/v1/status",
+        )
+
+    def test_health_json_subtree_is_strictly_typed(self) -> None:
+        document = {
+            "loaded": True,
+            "model": "m",
+            "context": {"native": 524288, "max_positions": 524288},
+            "concurrency": {"serving": 4},
+            "dialects": ["/v1/chat/completions"],
+        }
+        expected = {
+            "loaded": True,
+            "model": "m",
+            "context": {"native": 524288},
+            "concurrency": {"serving": 4},
+        }
+        self.assertTrue(json_subtree_match(document, expected))
+        self.assertTrue(json_subtree_match(document, {}))
+        self.assertFalse(json_subtree_match({"loaded": 1}, {"loaded": True}))
+        self.assertFalse(json_subtree_match({"loaded": True}, {"loaded": 1}))
+        self.assertFalse(json_subtree_match({"model": 4}, {"model": "4"}))
+        self.assertFalse(json_subtree_match({"slots": 4.0}, {"slots": 4}))
+        self.assertFalse(json_subtree_match({"slots": 4}, {"slots": 4.0}))
+        self.assertFalse(json_subtree_match({"context": "524288"}, {"context": {"native": 524288}}))
+        self.assertFalse(json_subtree_match({"model": "m"}, {"model": "m", "loaded": True}))
+        self.assertFalse(json_subtree_match({"a": [1, 2]}, {"a": [1]}))
+        self.assertTrue(json_subtree_match({"a": [True, 1]}, {"a": [True, 1]}))
+        self.assertFalse(json_subtree_match({"a": [1, True]}, {"a": [True, 1]}))
 
 
 class ThroughputRetentionTest(unittest.TestCase):

@@ -1,5 +1,10 @@
 # RTX 5090 Hardware Profile
 
+> **Legacy single-card reference, not the active workstation service.**
+> Monstera now uses [Qwen4 Strata, four 512K sessions](../../qwen4-strata-4x512k-migration.md)
+> and [these OpenCode / OMP settings](../../clients-rtx5090-qwen4.md).
+> Do not run this installer alongside the active two-GPU Qwen4 service.
+
 This is an opt-in standalone profile for a host with an RTX 5090 at physical
 GPU 0. It is separate from the canonical three-GPU RTX 3090 profile and from
 the `atx-dual` gateway profile.

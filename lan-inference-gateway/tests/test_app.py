@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
 
 import httpx
 import pytest
 
+from lan_inference_gateway.admission import parse_scheduler_metrics, SchedulerObservation
 from lan_inference_gateway.app import create_app
 from lan_inference_gateway.config import BackendConfig, ColdAdmissionConfig, ConfigurationError, GatewaySettings, PoolConfig
 
@@ -792,5 +795,373 @@ def test_pool_session_header_configuration(monkeypatch) -> None:
     )
     with pytest.raises(ConfigurationError):
         GatewaySettings.from_env()
+
+
+HEALTH_EXPECTED = {
+    "loaded": True,
+    "model": "qwen4-35b-a3b-q4-strata-native",
+    "context": {"native": 524288},
+    "concurrency": {"serving": 4},
+}
+
+
+def _strata_status_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "service": "strata",
+        "model": "qwen4-35b-a3b-q4-strata-native",
+        "loaded": True,
+        "auto_load": True,
+        "engine": "qwen4-fast-v0.2.27",
+        "context": {"native": 524288, "max_positions": 524288},
+        "concurrency": {"serving": 4, "requested": 4},
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.anyio
+async def test_health_json_requires_strict_typed_subtree_match() -> None:
+    backend = BackendConfig(
+        "strata",
+        "http://strata.test",
+        ("qwen4-35b-a3b-q4-strata-native",),
+        health_path="/v1/status",
+        health_json=HEALTH_EXPECTED,
+    )
+    state: dict[str, object] = {"status": 200, "body": b""}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/status"
+        return httpx.Response(
+            int(state["status"]),
+            content=bytes(state["body"]),
+            headers={"content-type": "application/json"},
+        )
+
+    app = create_app(GatewaySettings(backends=(backend,)), httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            cases: list[tuple[bytes, int, str]] = [
+                (json.dumps(_strata_status_payload()).encode(), 200, "ready"),
+                (json.dumps(_strata_status_payload(loaded=False)).encode(), 200, "not_loaded"),
+                (json.dumps(_strata_status_payload(loaded=1)).encode(), 200, "not_loaded"),
+                (json.dumps(_strata_status_payload(model="qwen4-35b-a3b-other")).encode(), 200, "not_loaded"),
+                (json.dumps(_strata_status_payload(context={"native": 262144})).encode(), 200, "not_loaded"),
+                (json.dumps(_strata_status_payload(context={"native": "524288"})).encode(), 200, "not_loaded"),
+                (
+                    json.dumps(_strata_status_payload(context={"native": 524288.0})).encode(),
+                    200,
+                    "not_loaded",
+                ),
+                (json.dumps(_strata_status_payload(concurrency={"serving": 1, "requested": 1})).encode(), 200, "not_loaded"),
+            ]
+            missing_context = _strata_status_payload()
+            del missing_context["context"]
+            cases.append((json.dumps(missing_context).encode(), 200, "not_loaded"))
+            cases.append((json.dumps([HEALTH_EXPECTED]).encode(), 200, "not_loaded"))
+            cases.append((b"{not-json", 200, "not_loaded"))
+            cases.append((json.dumps(_strata_status_payload()).encode(), 503, "unavailable"))
+
+            for body, status, backend_status in cases:
+                state["body"] = body
+                state["status"] = status
+                readiness = await client.get("/readyz")
+                assert readiness.status_code == (200 if backend_status == "ready" else 503)
+                assert readiness.json()["status"] == ("ready" if backend_status == "ready" else "degraded")
+                assert readiness.json()["backends"] == [{"name": "strata", "status": backend_status}]
+
+
+def test_backend_health_json_configuration_is_strict() -> None:
+    base = {"name": "strata", "base_url": "http://127.0.0.1:18081", "models": ["qwen4-35b-a3b-q4-strata-native"]}
+    assert BackendConfig.from_mapping(base).health_json is None
+    assert BackendConfig.from_mapping({**base, "health_json": HEALTH_EXPECTED}).health_json == HEALTH_EXPECTED
+
+    for bad in ([], "loaded", 5, {}):
+        with pytest.raises(ConfigurationError):
+            BackendConfig.from_mapping({**base, "health_json": bad})
+    with pytest.raises(ConfigurationError):
+        BackendConfig.from_mapping({**base, "health_json": HEALTH_EXPECTED, "unexpected": True})
+
+
+async def _eventually(condition, timeout: float = 5.0, message: str = "condition not met in time") -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(message)
+
+
+def test_cold_admission_configuration_accepts_four_slots() -> None:
+    minimum = {"metrics_url": "http://127.0.0.1:18081/metrics?format=prometheus", "target_model": "long-model"}
+    config = ColdAdmissionConfig.from_mapping(
+        {
+            **minimum,
+            "max_active_leases": 4,
+            "dispatch_running_limit": 3,
+            "cold_min_input_tokens": 0,
+            "queue_depth": 4,
+            "queue_timeout_seconds": 1800.0,
+            "upstream_timeout_seconds": 1800.0,
+        },
+        "strata",
+    )
+    assert (
+        config.max_active_leases,
+        config.dispatch_running_limit,
+        config.cold_min_input_tokens,
+        config.queue_depth,
+    ) == (4, 3, 0, 4)
+
+    legacy = ColdAdmissionConfig.from_mapping(minimum, "long")
+    assert (legacy.max_active_leases, legacy.dispatch_running_limit, legacy.cold_min_input_tokens, legacy.queue_depth) == (
+        3,
+        2,
+        100_000,
+        3,
+    )
+
+    unbounded = ColdAdmissionConfig.from_mapping(
+        {**minimum, "max_active_leases": 64, "dispatch_running_limit": 32, "queue_depth": 64},
+        "long",
+    )
+    assert unbounded.max_active_leases == 64 and unbounded.queue_depth == 64
+
+    for bad in (
+        {"max_active_leases": 4, "dispatch_running_limit": 4},
+        {"max_active_leases": 4, "dispatch_running_limit": 0},
+        {"max_active_leases": 0},
+        {"queue_depth": 0},
+        {"cold_min_input_tokens": -1},
+        {"metrics_format": "strata"},
+        {"max_active_leases": True},
+    ):
+        with pytest.raises(ConfigurationError):
+            ColdAdmissionConfig.from_mapping({**minimum, **bad}, "long")
+
+
+def _strata_admission_settings(**overrides: object) -> GatewaySettings:
+    config = {
+        "metrics_url": "http://127.0.0.1:18081/metrics?format=prometheus",
+        "target_model": "qwen4-35b-a3b-q4-strata-native",
+        "max_active_leases": 4,
+        "dispatch_running_limit": 3,
+        "cold_min_input_tokens": 0,
+        "poll_interval_seconds": 0.01,
+        "queue_depth": 4,
+        "queue_timeout_seconds": 0.5,
+    }
+    config.update(overrides)
+    return GatewaySettings(
+        backends=(
+            BackendConfig(
+                "strata",
+                "http://strata.test",
+                ("qwen4-35b-a3b-q4-strata-native",),
+                cold_admission=ColdAdmissionConfig(**config),
+            ),
+        ),
+    )
+
+
+def _scheduler_text(inflight: int, model: str = "qwen4-35b-a3b-q4-strata-native") -> str:
+    return (
+        f'vllm:num_requests_running{{model_name="{model}"}} {inflight}\n'
+        f'vllm:num_requests_waiting{{model_name="{model}"}} 0\n'
+    )
+
+
+@pytest.mark.anyio
+async def test_c4_admission_holds_four_short_requests_and_bounds_the_queue() -> None:
+    state = {"inflight": 0, "posts": 0, "hold": None}
+    probes: list[httpx.Request] = []
+    short = {
+        "model": "qwen4-35b-a3b-q4-strata-native",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            assert request.url.query == b"format=prometheus"
+            probes.append(request)
+            return httpx.Response(200, text=_scheduler_text(state["inflight"]))
+        state["posts"] += 1
+        state["inflight"] += 1
+        try:
+            await state["hold"].wait()
+        finally:
+            state["inflight"] -= 1
+        return httpx.Response(200, json={"id": "chatcmpl-1", "model": "qwen4-35b-a3b-q4-strata-native"})
+
+    app = create_app(_strata_admission_settings(), httpx.MockTransport(handler))
+    controller = app.state.admission_controllers["strata"]
+    state["hold"] = asyncio.Event()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            first_four = [
+                asyncio.create_task(client.post("/v1/chat/completions", json=short)) for _ in range(4)
+            ]
+            await _eventually(lambda: controller.metrics.inflight == 4 and controller.metrics.queue_depth == 0)
+
+            fifth = asyncio.create_task(client.post("/v1/chat/completions", json=short))
+            await _eventually(lambda: controller.metrics.queue_depth == 1 and controller.metrics.inflight == 4)
+
+            pending = [
+                asyncio.create_task(client.post("/v1/chat/completions", json=short)) for _ in range(3)
+            ]
+            await _eventually(lambda: controller.metrics.queue_depth == 4)
+
+            rejected = await client.post("/v1/chat/completions", json=short)
+            assert rejected.status_code == 503
+            assert rejected.json()["error"]["type"] == "admission_queue_full"
+            assert rejected.headers["retry-after"] == "1"
+            assert state["posts"] == 4 and controller.metrics.inflight == 4
+
+            state["hold"].set()
+            responses = await asyncio.gather(*first_four, *pending)
+            fifth_response = await fifth
+
+    for response in responses:
+        assert response.status_code == 200
+        assert response.headers["x-inference-admission"] == "c3"
+    assert fifth_response.status_code == 200
+    assert fifth_response.headers["x-inference-admission"] == "c3"
+    for response in (fifth_response, *responses[4:]):
+        assert float(response.headers["x-inference-gateway-admission-wait-ms"]) > 0
+    assert state["posts"] == 8
+    assert controller.metrics.inflight == 0
+    assert controller.metrics.queue_depth == 0
+    assert probes
+    assert all(probe.headers["accept"] == "text/plain" for probe in probes)
+
+
+@pytest.mark.anyio
+async def test_zero_threshold_gates_short_requests_but_positive_threshold_does_not() -> None:
+    short = {
+        "model": "qwen4-35b-a3b-q4-strata-native",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    async def request_with_threshold(cold_min_input_tokens: int) -> httpx.Headers:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/metrics":
+                return httpx.Response(200, text=_scheduler_text(0))
+            return httpx.Response(200, json={"id": "chatcmpl-1"})
+
+        app = create_app(
+            _strata_admission_settings(cold_min_input_tokens=cold_min_input_tokens),
+            httpx.MockTransport(handler),
+        )
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+            ) as client:
+                response = await client.post("/v1/chat/completions", json=short)
+        assert response.status_code == 200
+        return response.headers
+
+    gated = await request_with_threshold(0)
+    assert gated.get("x-inference-admission") == "c3"
+
+    bypassed = await request_with_threshold(10)
+    assert bypassed.get("x-inference-admission") is None
+
+
+def test_parse_scheduler_metrics_requires_modelled_vllm_pair() -> None:
+    assert parse_scheduler_metrics(_scheduler_text(2), "qwen4-35b-a3b-q4-strata-native") == SchedulerObservation(2, 0)
+    other = _scheduler_text(2, model="other-model")
+    with pytest.raises(ValueError):
+        parse_scheduler_metrics(other, "qwen4-35b-a3b-q4-strata-native")
+    with pytest.raises(ValueError):
+        parse_scheduler_metrics(
+            f'vllm:num_requests_running{{model_name="qwen4-35b-a3b-q4-strata-native"}} 0\n',
+            "qwen4-35b-a3b-q4-strata-native",
+        )
+
+
+@pytest.mark.anyio
+async def test_scheduler_probe_asks_for_text_plain_metrics() -> None:
+    probes: list[httpx.Request] = []
+    short = {
+        "model": "qwen4-35b-a3b-q4-strata-native",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            probes.append(request)
+            return httpx.Response(200, text=_scheduler_text(0))
+        return httpx.Response(200, json={"id": "chatcmpl-1"})
+
+    app = create_app(_strata_admission_settings(), httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            response = await client.post("/v1/chat/completions", json=short)
+
+    assert response.status_code == 200
+    assert probes, "the gated request was not dispatched through a scheduler probe"
+    assert all(probe.headers["accept"] == "text/plain" for probe in probes)
+    assert all(probe.url.query == b"format=prometheus" for probe in probes)
+
+
+@pytest.mark.anyio
+async def test_admission_releases_tickets_and_leases_on_cancellation_and_stream_failure() -> None:
+    state = {"inflight": 0, "status": 200, "hold": None}
+    short = {
+        "model": "qwen4-35b-a3b-q4-strata-native",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text=_scheduler_text(state["inflight"]))
+        state["inflight"] += 1
+        try:
+            if state["status"] == 200:
+                await state["hold"].wait()
+        finally:
+            state["inflight"] -= 1
+        if state["status"] != 200:
+            return httpx.Response(state["status"], json={"error": {"message": "upstream error"}})
+        return httpx.Response(200, json={"id": "chatcmpl-1"})
+
+    app = create_app(_strata_admission_settings(), httpx.MockTransport(handler))
+    controller = app.state.admission_controllers["strata"]
+    state["hold"] = asyncio.Event()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+            held = [
+                asyncio.create_task(client.post("/v1/chat/completions", json=short)) for _ in range(4)
+            ]
+            await _eventually(lambda: controller.metrics.inflight == 4)
+
+            queued = asyncio.create_task(client.post("/v1/chat/completions", json=short))
+            await _eventually(lambda: controller.metrics.queue_depth == 1)
+            queued.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await queued
+            await _eventually(lambda: controller.metrics.queue_depth == 0)
+            assert controller.metrics.events["cancelled"] == 1
+
+            state["hold"].set()
+            responses = await asyncio.gather(*held)
+            assert all(response.status_code == 200 for response in responses)
+            await _eventually(lambda: controller.metrics.inflight == 0)
+
+            state["hold"] = asyncio.Event()
+            active = asyncio.create_task(client.post("/v1/chat/completions", json=short))
+            await _eventually(lambda: controller.metrics.inflight == 1)
+            active.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await active
+            await _eventually(lambda: controller.metrics.inflight == 0)
+
+            state["status"] = 500
+            failed_stream = await client.post("/v1/chat/completions", json={**short, "stream": True})
+
+    assert failed_stream.status_code == 500
+    assert failed_stream.headers["x-inference-admission"] == "c3"
+    assert controller.metrics.inflight == 0
+    assert controller.metrics.queue_depth == 0
 
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Recover an interrupted Qwen4 migration to the original vLLM stack
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/ai-server/qwen4-strata-activation.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /var/lib/ai-server/qwen4-strata-control.py --recover
+TimeoutStartSec=1800
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

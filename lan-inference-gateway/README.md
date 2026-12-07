@@ -94,6 +94,25 @@ IDs for predictable model selection. Inference responses include
 
 Each backend's `health_path` defaults to `/health`. Set it to `null` when the upstream runtime has no suitable probe; `/readyz` will report that backend as `not_configured` and return `503` until a probe is configured.
 
+A probe may also verify the response content, not just the status code. Add an optional `health_json` object to the backend; the probe then has to return an HTTP success whose body is a JSON object matching `health_json` as a strict typed subtree: every key in `health_json` must exist in the response with a strictly typed equal value (extra response keys are ignored, booleans never match numbers, integers never match strings or floats, and lists must have the same length with strictly typed elements). A successful response that fails the match reports the backend as `not_loaded` and keeps `/readyz` at `503`. Backends without `health_json` keep the status-code-only behavior:
+
+```bash
+export LAN_INFERENCE_BACKENDS='[
+  {
+    "name": "qwen4-strata",
+    "base_url": "http://127.0.0.1:18081",
+    "models": ["qwen4-35b-a3b-q4-strata-native"],
+    "health_path": "/v1/status",
+    "health_json": {
+      "loaded": true,
+      "model": "qwen4-35b-a3b-q4-strata-native",
+      "context": { "native": 524288 },
+      "concurrency": { "serving": 4 }
+    }
+  }
+]'
+```
+
 ```bash
 curl http://gateway-host:8088/v1/models
 curl http://gateway-host:8088/readyz -H 'authorization: Bearer replace-with-a-random-secret'
@@ -103,6 +122,26 @@ curl http://gateway-host:8088/v1/chat/completions \
   -d '{"model":"qwen3.8-27b-q5-gpukv64","messages":[{"role":"user","content":"Explain this error."}]}'
 ```
 
+## Long-request admission
+
+For a dedicated long-context backend, add an optional `cold_admission` object to the backend. A request whose estimated input length (message characters / 4, conservative) reaches `cold_min_input_tokens` takes an admission lease before dispatch: it is only sent upstream while the gateway holds fewer than `max_active_leases` leases, the bounded waiting queue (`queue_depth`) has a slot, and the upstream scheduler reports at most `dispatch_running_limit` running requests and none waiting. `cold_min_input_tokens: 0` gates every request, including short ones; shorter requests bypass admission entirely.
+
+| key | default | meaning |
+| --- | --- | --- |
+| `metrics_url` | required | loopback URL of the upstream scheduler metrics; Strata's content-negotiated view is `/metrics?format=prometheus` |
+| `target_model` | required | model the scheduler metrics are filtered by |
+| `max_active_leases` | `3` | maximum leases the gateway holds for this backend |
+| `dispatch_running_limit` | `2` | maximum upstream running requests at which a new request is dispatched |
+| `cold_min_input_tokens` | `100000` | estimated input tokens at which a request takes a lease; `0` gates all requests |
+| `poll_interval_seconds` | `1.0` | scheduler poll interval while queued |
+| `queue_depth` | `3` | maximum requests waiting for a lease |
+| `queue_timeout_seconds` | `900.0` | maximum time a request may wait for a lease |
+| `upstream_timeout_seconds` | `600.0` | per-request upstream timeout for admitted requests |
+
+The scheduler state is read from `vllm:num_requests_running` / `vllm:num_requests_waiting` samples labelled with `target_model`. The probe sends `Accept: text/plain`, so a runtime that serves its metrics content-negotiated (Strata's `/metrics`, JSON by default) answers with the Prometheus text view that carries vLLM's names.
+
+Admitted responses carry `X-Inference-Admission: cN`, where `N` is the configured `dispatch_running_limit` (the legacy default dispatch limit of 2 reports `c2`), plus `X-Inference-Gateway-Admission-Wait-Ms` with the wait in the queue. A full queue returns a retryable `503 admission_queue_full`, a waited-out deadline `504 admission_queue_deadline_exceeded`, and a client that goes away before dispatch `499 request_cancelled`. Leases are released when the upstream response finishes or fails, including cancelled and failed streams.
+
 ## Verification
 
 ```bash
@@ -111,8 +150,10 @@ curl http://gateway-host:8088/v1/chat/completions \
 
 The tests use an in-memory upstream transport. They validate singleton and
 replica-pool routing, session affinity, saturation, failover, non-streaming and
-streaming OpenAI response forwarding, gateway authentication, and readiness
-probes without requiring a local model runtime.
+streaming OpenAI response forwarding, gateway authentication, status-code and
+strict-subtree (`health_json`) readiness probes, and the bounded
+long-request admission gate (lease caps, queue overflow, zero-token threshold,
+cancellation and stream-failure release) without requiring a local model runtime.
 
 `/metrics` exposes pool counters with only `pool`, `replica`, and bounded
 `reason` labels. It exports route decisions, affinity hits and misses,

@@ -1,0 +1,20 @@
+[Unit]
+Description=Qwen4 Strata GPU %i and loaded-state telemetry
+Requires=ai-qwen4-strata.service
+BindsTo=ai-qwen4-strata.service
+After=ai-qwen4-strata.service
+PartOf=ai-qwen4-strata.service
+ConditionPathExists=/usr/bin/nvidia-smi
+
+[Service]
+Type=simple
+User=michel
+Group=michel
+WorkingDirectory=/home/michel/LLMs-tests/localLLMinference
+ExecStart=/home/michel/LLMs-tests/rtx5090-qwen4-bench/production-venv/bin/python -u /home/michel/LLMs-tests/localLLMinference/tools/qwen_gpu_monitor.py --url http://127.0.0.1:18081/v1/status --require-loaded --gpu %i --interval 15
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

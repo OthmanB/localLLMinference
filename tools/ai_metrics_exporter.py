@@ -71,6 +71,20 @@ VLLM_TO_MODEL_COUNTERS = {
     "vllm:prompt_tokens_cached_total": "ai_model_cached_prompt_tokens_total",
     "vllm:generation_tokens_total": "ai_model_completion_tokens_total",
 }
+# Strata's /metrics/prometheus reuses llama-server's names, but its prompt
+# counters are already disjoint: llamacpp:prompt_tokens_total counts only the
+# tokens the engine actually read (cached prefix excluded by the runtime), and
+# llamacpp:prompt_tokens_cached_total counts the tokens the prefix cache
+# already held, in tokens. strata:requests_total has no llama-server name.
+STRATA_TO_MODEL_METRICS = {
+    "llamacpp:prompt_tokens_total": "ai_model_prompt_tokens_total",
+    "llamacpp:prompt_tokens_cached_total": "ai_model_cached_prompt_tokens_total",
+    "llamacpp:tokens_predicted_total": "ai_model_completion_tokens_total",
+    "llamacpp:requests_processing": "ai_model_requests_active",
+    "llamacpp:prompt_tokens_seconds": "ai_model_prefill_tokens_per_second",
+    "llamacpp:predicted_tokens_seconds": "ai_model_decode_tokens_per_second",
+    "strata:requests_total": "ai_model_requests_completed_total",
+}
 VLLM_COLD_ADMISSION_METRICS = {
     "ai_gateway_cold_admission_queue_depth",
     "ai_gateway_cold_admission_inflight",
@@ -187,7 +201,11 @@ ACCOUNTING_METRIC_DEFINITIONS = {
 }
 EXPORTER_METRIC_DEFINITIONS = {
     "ai_serving_profile_info": ("Configured active serving profile.", "gauge"),
-    "ai_backend_up": ("Whether the configured backend metrics endpoint is reachable.", "gauge"),
+    "ai_backend_up": (
+        "Whether the configured backend metrics endpoint is reachable and, when health_json is "
+        "configured, reports the expected ready state.",
+        "gauge",
+    ),
     "ai_replica_up": ("Whether the configured backend replica metrics endpoint is reachable.", "gauge"),
     "ai_backend_cache_observation_info": (
         "Cached-input accounting observation status for a backend.",
@@ -265,6 +283,8 @@ def load_backends() -> dict[str, dict[str, object]]:
     raw = os.getenv("AI_METRICS_BACKENDS")
     if not raw:
         validate_backend_gpu_ownership(DEFAULT_BACKENDS)
+        validate_backend_metrics_format(DEFAULT_BACKENDS)
+        validate_backend_health(DEFAULT_BACKENDS)
         return DEFAULT_BACKENDS
     value = json.loads(raw)
     if not isinstance(value, dict):
@@ -272,6 +292,8 @@ def load_backends() -> dict[str, dict[str, object]]:
     if not all(isinstance(name, str) and isinstance(backend, dict) for name, backend in value.items()):
         raise ValueError("AI_METRICS_BACKENDS values must be JSON objects")
     validate_backend_gpu_ownership(value)
+    validate_backend_metrics_format(value)
+    validate_backend_health(value)
     return value
 
 
@@ -302,6 +324,41 @@ def validate_backend_gpu_ownership(backends: Mapping[str, Mapping[str, object]])
                     f"{previous_owner!r} and {backend_name!r}"
                 )
             owners[gpu] = backend_name
+
+
+def validate_backend_metrics_format(backends: Mapping[str, Mapping[str, object]]) -> None:
+    """Reject unknown explicit metrics formats instead of silently choosing a parser."""
+    for backend_name, backend in backends.items():
+        metrics_format = backend.get("metrics_format")
+        if metrics_format is not None and str(metrics_format).lower() != "strata":
+            raise ValueError(
+                f"backend {backend_name!r} has unsupported metrics_format {metrics_format!r}; "
+                "only 'strata' is supported"
+            )
+
+
+def validate_backend_health(backends: Mapping[str, Mapping[str, object]]) -> None:
+    """Reject JSON health probes that cannot be resolved against the backend URL."""
+    for backend_name, backend in backends.items():
+        if "health_json" not in backend:
+            continue
+        health_json = backend.get("health_json")
+        if not isinstance(health_json, Mapping) or not health_json:
+            raise ValueError(f"backend {backend_name!r} health_json must be a non-empty JSON object")
+        health_url = backend.get("health_url")
+        if health_url is not None:
+            if not isinstance(health_url, str) or not health_url:
+                raise ValueError(f"backend {backend_name!r} health_url must be a non-empty string")
+            continue
+        health_path = backend.get("health_path", "/v1/status")
+        if not isinstance(health_path, str) or not health_path.startswith("/"):
+            raise ValueError(f"backend {backend_name!r} health_path must start with '/'")
+        scheme, _, rest = str(backend.get("url", "")).partition("://")
+        host, _, _ = rest.partition("/")
+        if not scheme or not host:
+            raise ValueError(
+                f"backend {backend_name!r} configures health_json but has no usable url for its health probe"
+            )
 
 
 def cached_input_mode(backend: Mapping[str, object], backend_name: str = "") -> str:
@@ -491,6 +548,54 @@ def fetch_json(url: str) -> dict:
     return value
 
 
+def backend_health_url(backend: Mapping[str, object]) -> str:
+    """Resolve the JSON health probe: health_url, or health_path on the metrics URL's host."""
+    health_url = backend.get("health_url")
+    if isinstance(health_url, str) and health_url:
+        return health_url
+    health_path = str(backend.get("health_path", "/v1/status"))
+    scheme, _, rest = str(backend.get("url", "")).partition("://")
+    host, _, _ = rest.partition("/")
+    return f"{scheme}://{host}{health_path}"
+
+
+def fetch_health_json(backend: Mapping[str, object]) -> dict | None:
+    """Fetch the backend's JSON health document; None when unreachable or not an object."""
+    try:
+        return fetch_json(backend_health_url(backend))
+    except (OSError, ValueError):
+        return None
+
+
+def json_subtree_match(actual: object, expected: object) -> bool:
+    """Strict typed JSON-subtree match of `expected` inside `actual`.
+
+    Every key and type of `expected` must occur verbatim in `actual`: extra
+    keys in `actual` are fine, but `true` never matches `1`, `"4"` never
+    matches `4`, and a missing or reshaped value fails the match.
+    """
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping):
+            return False
+        return all(
+            key in actual and json_subtree_match(actual[key], value)
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(json_subtree_match(item, wanted) for item, wanted in zip(actual, expected))
+        )
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual == expected
+    if isinstance(expected, bool):
+        return isinstance(actual, bool) and actual == expected
+    if isinstance(expected, (int, float)):
+        return type(actual) is type(expected) and actual == expected
+    return expected is None and actual is None
+
+
 def parse_llama_metrics(
     text: str,
     labels: Mapping[str, str],
@@ -604,6 +709,63 @@ def parse_vllm_metrics(
         "completion_tokens": values["ai_model_completion_tokens_total"],
         "requests_active": values["ai_model_requests_active"],
     }
+
+
+def parse_strata_metrics(
+    text: str,
+    labels: Mapping[str, str],
+    comments_seen: set[str],
+    rate_state: dict[str, float] | None = None,
+    cached_input_mode: str = "observed",
+) -> tuple[list[str], dict[str, float]]:
+    """Normalize Strata's /metrics/prometheus counters without double-counting its cache.
+
+    The pinned Strata revision reports llamacpp:prompt_tokens_total as the
+    tokens the engine actually read (the cached prefix is already excluded by
+    the runtime) and llamacpp:prompt_tokens_cached_total as the prefix-cache
+    hits, in tokens, so both map through verbatim. The two throughput gauges
+    average the window between Strata scrapes and read 0 while idle, so the
+    last nonzero sample is retained like the llama.cpp runtime.
+    """
+    output: list[str] = []
+    labels = {**labels, "runtime": "strata"}
+    rate_key = metric_key(labels.get("model", ""), labels.get("gpu_uuid", ""))
+    observation = {
+        "prompt_tokens": 0.0,
+        "cached_prompt_tokens": 0.0,
+        "completion_tokens": 0.0,
+        "requests_active": 0.0,
+    }
+    for line in text.splitlines():
+        if line.startswith("#"):
+            if line not in comments_seen:
+                comments_seen.add(line)
+                output.append(line)
+            continue
+        match = METRIC_LINE.match(line)
+        if not match:
+            continue
+        name, _, existing, value = match.groups()
+        numeric_value = _number(value)
+        generic_name = STRATA_TO_MODEL_METRICS.get(name)
+        trusted_cached_metric = not (
+            name == "llamacpp:prompt_tokens_cached_total" and cached_input_mode == "unobserved"
+        )
+        if generic_name and trusted_cached_metric:
+            add_model_metric_definitions(output, [generic_name], comments_seen)
+        output.append(f"{name}{add_labels(existing, labels)} {value}")
+        if generic_name and trusted_cached_metric:
+            retained = retain_nonzero_rate(rate_state, rate_key, generic_name, numeric_value)
+            output.append(f"{generic_name}{add_labels(None, labels)} {retained}")
+        if name == "llamacpp:prompt_tokens_total":
+            observation["prompt_tokens"] = numeric_value
+        elif name == "llamacpp:prompt_tokens_cached_total" and cached_input_mode != "unobserved":
+            observation["cached_prompt_tokens"] = numeric_value
+        elif name == "llamacpp:tokens_predicted_total":
+            observation["completion_tokens"] = numeric_value
+        elif name == "llamacpp:requests_processing":
+            observation["requests_active"] = numeric_value
+    return output, observation
 
 
 def parse_freetoken_stats(
@@ -786,6 +948,8 @@ class MetricsState:
         gateway_metrics_url: str | None = None,
     ) -> None:
         validate_backend_gpu_ownership(backends)
+        validate_backend_metrics_format(backends)
+        validate_backend_health(backends)
         self.backends = backends
         self.accounting = accounting
         self.gateway_metrics_url = (
@@ -885,7 +1049,15 @@ class MetricsState:
                     "gpu": primary_gpu,
                     "gpu_uuid": gpu_uuids[primary_gpu],
                 }
-                if backend.get("format", "prometheus") == "freetoken":
+                if str(backend.get("metrics_format", "")).lower() == "strata":
+                    parsed, observation = parse_strata_metrics(
+                        fetch_metrics(str(backend["url"])),
+                        primary_labels,
+                        comments_seen,
+                        self.rate_state,
+                        cached_mode,
+                    )
+                elif backend.get("format", "prometheus") == "freetoken":
                     parsed, observation = parse_freetoken_stats(
                         fetch_json(str(backend["url"])), primary_labels, comments_seen, self.rate_state
                     )
@@ -931,6 +1103,12 @@ class MetricsState:
                     }
             except (OSError, ValueError, KeyError):
                 scrape_error = 1
+            if backend_up:
+                health_json = backend.get("health_json")
+                if isinstance(health_json, Mapping) and health_json:
+                    document = fetch_health_json(backend)
+                    if document is None or not json_subtree_match(document, health_json):
+                        backend_up = 0
             backend_labels = {
                 "backend": backend_name,
                 "model": model,

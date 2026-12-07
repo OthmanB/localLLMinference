@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write periodic llama.cpp, GPU, and host-memory telemetry as JSONL."""
+"""Write periodic inference, GPU, and host-memory telemetry as JSONL."""
 
 from __future__ import annotations
 
@@ -85,22 +85,30 @@ def meminfo() -> dict[str, object]:
     }
 
 
-def health_snapshot(url: str) -> dict:
+def health_snapshot(url: str, require_loaded: bool = False) -> dict:
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
-            return {"status": response.status}
+            result = {"status": response.status}
+            if require_loaded:
+                try:
+                    payload = json.load(response)
+                except ValueError:
+                    result.update(ready=False, error="Invalid loaded-state JSON")
+                else:
+                    result["ready"] = isinstance(payload, dict) and payload.get("loaded") is True
+            return result
     except urllib.error.HTTPError as error:
-        return {"status": error.code}
+        return {"status": error.code, **({"ready": False} if require_loaded else {})}
     except (OSError, urllib.error.URLError) as error:
-        return {"status": None, "error": str(error)}
+        return {"status": None, "error": str(error), **({"ready": False} if require_loaded else {})}
 
 
-def snapshot(url: str, gpu: int) -> dict:
+def snapshot(url: str, gpu: int, require_loaded: bool = False) -> dict:
     load = os.getloadavg()
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "health": health_snapshot(url),
+        "health": health_snapshot(url, require_loaded),
         "gpu": gpu_snapshot(gpu),
         "host": {"load1": load[0], "load5": load[1], "load15": load[2], "meminfo_kib": meminfo()},
     }
@@ -111,13 +119,15 @@ def main() -> int:
     parser.add_argument("--url", default="http://127.0.0.1:8080/health")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--interval", type=float, default=15.0)
+    parser.add_argument("--require-loaded", action="store_true",
+                        help="require a JSON loaded=true response instead of only HTTP success")
     args = parser.parse_args()
     if args.gpu < 0 or args.interval <= 0:
         parser.error("--gpu must be non-negative and --interval must be positive")
 
     next_sample = time.monotonic()
     while True:
-        print(json.dumps(snapshot(args.url, args.gpu), separators=(",", ":")), flush=True)
+        print(json.dumps(snapshot(args.url, args.gpu, args.require_loaded), separators=(",", ":")), flush=True)
         next_sample += args.interval
         time.sleep(max(0.0, next_sample - time.monotonic()))
 

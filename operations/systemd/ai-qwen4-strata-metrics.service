@@ -1,0 +1,20 @@
+[Unit]
+Description=Prometheus exporter for Qwen4 Strata
+Wants=network-online.target
+After=network-online.target ai-qwen4-strata.service ai-qwen4-strata-gateway.service
+Conflicts=ai-qwen3.8-vllm-tp2-metrics.service
+
+[Service]
+Type=simple
+User=michel
+Group=michel
+EnvironmentFile=/etc/ai-server/ai-qwen4-strata-metrics.env
+StateDirectory=ai-qwen4-strata-metrics
+WorkingDirectory=/home/michel/LLMs-tests/localLLMinference
+ExecStart=/home/michel/LLMs-tests/rtx5090-qwen4-bench/production-venv/bin/python /home/michel/LLMs-tests/localLLMinference/tools/ai_metrics_exporter.py --host ${AI_METRICS_LISTEN_HOST} --host-id ${AI_METRICS_HOST_ID} --port 9108 --state-path /var/lib/ai-qwen4-strata-metrics/cost-accounting-state.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

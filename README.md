@@ -25,9 +25,13 @@ environment or an operating-system secret manager.
   the decision to keep Flash-Next while replacing the GPU 2 Qwen3.8 service.
   The experimental Qwen4 deployment is not included in the public installer.
 
+- [Qwen4 on two RTX 5090s](research/qwen4-rtx5090-capacity-and-speed-2026-12-07.md):
+  measured three- and four-session 512K–1M capacity, prefill/decode rates,
+  host-memory tradeoffs, and serving adjustments for the Strata/DFlash2 fork.
+
 ## Hardware Profiles
 
-The shipped operational templates target the three-GPU RTX 3090 host:
+The original operational templates target the three-GPU RTX 3090 host:
 
 - `atx-dual`: two independent llamAmpere Qwen replicas on physical GPUs 1 and
   2, with Muse on GPU 0 and the authenticated gateway on port 8088.
@@ -38,6 +42,13 @@ The RTX 5090 material is maintained separately under
 profile for physical GPU 0 on the two-RTX 5090 workstation. It is not a value
 accepted by `qwen-profile-switch.sh`, does not install the gateway, and must
 not be activated concurrently with a service that owns that GPU or port.
+
+The dual-5090 workstation now serves **Qwen4 IQ4_XS + Strata/DFlash2**, four
+independent 524288-token windows, through authenticated port **8080**.
+Use the [migration/rollback runbook](operations/qwen4-strata-4x512k-migration.md)
+and [OpenCode / OMP client setup](operations/clients-rtx5090-qwen4.md).
+The older single-card llama.cpp material is a legacy reference, not the active
+workstation deployment. The separate RTX 3090 host remains on its own profiles.
 
 The dated plan for consolidating these profiles and evaluating vLLM/SGLang is
 `research/qwen3.8-27b-rtx5090-consolidation-and-serving-plan-2026-09-20.md`.

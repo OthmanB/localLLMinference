@@ -5,6 +5,8 @@
 !**/*.env.example
 !operations/config/profiles/*.gateway.env
 !operations/config/profiles/*.metrics.env
+!operations/config/ai-qwen4-strata-gateway.env
+!operations/config/ai-qwen4-strata-metrics.env
 *.local
 *.local.*
 operations/*.local.md
@@ -56,6 +58,7 @@ research/*.log
 *.raw.jsonl
 *.preds.jsonl
 *.lock
+!operations/config/ai-qwen4-strata-requirements.lock
 *.pid
 *.bak
 *.bak.*

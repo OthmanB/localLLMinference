@@ -1,4 +1,4 @@
-"""Minimal C<=2 admission for a dedicated long-context backend."""
+"""Bounded, pressure-aware admission for a dedicated long-context backend."""
 
 from __future__ import annotations
 
@@ -152,51 +152,62 @@ class ColdAdmissionController:
             self.metrics.queue_depth = len(self._queue)
             self.metrics.event("enqueued")
 
-        while True:
-            now = time.monotonic()
-            wait_seconds = now - accepted_at
-            if now >= accepted_at + self.config.queue_timeout_seconds:
-                await self._remove(ticket, "expired", wait_seconds)
-                raise AdmissionExpired
-            if await request.is_disconnected():
-                await self._remove(ticket, "cancelled", wait_seconds)
-                raise AdmissionCancelled
+        try:
+            while True:
+                now = time.monotonic()
+                wait_seconds = now - accepted_at
+                if now >= accepted_at + self.config.queue_timeout_seconds:
+                    await self._remove(ticket, "expired", wait_seconds)
+                    raise AdmissionExpired
+                if await request.is_disconnected():
+                    await self._remove(ticket, "cancelled", wait_seconds)
+                    raise AdmissionCancelled
 
-            async with self._lock:
-                is_head = bool(self._queue) and self._queue[0] is ticket
-                lease_available = self._leases < self.config.max_active_leases
+                async with self._lock:
+                    is_head = bool(self._queue) and self._queue[0] is ticket
+                    lease_available = self._leases < self.config.max_active_leases
 
-            if is_head and lease_available:
-                observation = await self._scheduler(client)
-                if observation is not None:
-                    async with self._lock:
-                        is_head = bool(self._queue) and self._queue[0] is ticket
-                        lease_available = self._leases < self.config.max_active_leases
-                        if (
-                            is_head
-                            and lease_available
-                            and observation.running <= self.config.dispatch_running_limit
-                            and observation.waiting == 0
-                        ):
-                            self._queue.popleft()
-                            self._leases += 1
-                            self.metrics.queue_depth = len(self._queue)
-                            self.metrics.inflight = self._leases
-                            event = "dispatched_immediate" if wait_seconds < 0.01 else "dispatched_queued"
-                            self.metrics.event(event)
-                            self.metrics.wait_seconds["dispatched"] += wait_seconds
-                            self.metrics.transition(event, wait_seconds)
-                            released = False
+                if is_head and lease_available:
+                    observation = await self._scheduler(client)
+                    if observation is not None:
+                        async with self._lock:
+                            is_head = bool(self._queue) and self._queue[0] is ticket
+                            lease_available = self._leases < self.config.max_active_leases
+                            if (
+                                is_head
+                                and lease_available
+                                and observation.running <= self.config.dispatch_running_limit
+                                and observation.waiting == 0
+                            ):
+                                self._queue.popleft()
+                                self._leases += 1
+                                self.metrics.queue_depth = len(self._queue)
+                                self.metrics.inflight = self._leases
+                                event = "dispatched_immediate" if wait_seconds < 0.01 else "dispatched_queued"
+                                self.metrics.event(event)
+                                self.metrics.wait_seconds["dispatched"] += wait_seconds
+                                self.metrics.transition(event, wait_seconds)
+                                released = False
 
-                            def release() -> None:
-                                nonlocal released
-                                if not released:
-                                    released = True
-                                    self._release()
+                                def release() -> None:
+                                    nonlocal released
+                                    if not released:
+                                        released = True
+                                        self._release()
 
-                            return AdmissionLease(wait_seconds, release)
+                                return AdmissionLease(wait_seconds, release)
 
-            await asyncio.sleep(self.config.poll_interval_seconds)
+                await asyncio.sleep(self.config.poll_interval_seconds)
+        except BaseException:
+            # The request went away without the loop noticing (its task was
+            # cancelled while queued): drop the ticket so the bounded queue
+            # cannot keep a dead entry.  The explicit expired/cancelled
+            # outcomes already removed it; _remove is a no-op in that case.
+            try:
+                await self._remove(ticket, "cancelled", time.monotonic() - accepted_at)
+            except BaseException:
+                pass
+            raise
 
     async def _remove(self, ticket: _Ticket, outcome: str, wait_seconds: float) -> None:
         async with self._lock:
@@ -211,7 +222,14 @@ class ColdAdmissionController:
 
     async def _scheduler(self, client: httpx.AsyncClient) -> SchedulerObservation | None:
         try:
-            response = await client.get(self.config.metrics_url, timeout=min(5.0, self.config.poll_interval_seconds * 2))
+            # Accept: text/plain keeps content-negotiated runtimes (Strata's
+            # /metrics?format=prometheus) serving the Prometheus text view with
+            # vLLM's names; plain vLLM ignores the header.
+            response = await client.get(
+                self.config.metrics_url,
+                headers={"accept": "text/plain"},
+                timeout=min(5.0, self.config.poll_interval_seconds * 2),
+            )
             response.raise_for_status()
             observation = parse_scheduler_metrics(response.text, self.config.target_model)
         except (httpx.HTTPError, ValueError):

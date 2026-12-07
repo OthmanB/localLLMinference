@@ -234,7 +234,7 @@ def create_app(
                 admission_release = admission_lease.release
                 response_headers.update(
                     {
-                        "X-Inference-Admission": "c2",
+                        "X-Inference-Admission": f"c{admission_controller.config.dispatch_running_limit}",
                         "X-Inference-Gateway-Admission-Wait-Ms": str(round(admission_lease.wait_seconds * 1000, 3)),
                     }
                 )
@@ -457,7 +457,42 @@ async def _probe_backend(
     except httpx.HTTPError:
         return "unavailable", False
 
-    return ("ready", True) if response.is_success else ("unavailable", False)
+    if not response.is_success:
+        return "unavailable", False
+    if backend.health_json is None:
+        return "ready", True
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return "not_loaded", False
+    return ("ready", True) if _matches_json_subtree(backend.health_json, payload) else ("not_loaded", False)
+
+
+def _matches_json_subtree(expected: object, actual: object) -> bool:
+    """Strict typed JSON-subtree match.
+
+    Every key in `expected` must exist in `actual` with a strictly typed
+    equal value; extra keys in `actual` are ignored.  Booleans never match
+    numbers, integers never match floats, and lists must have the same
+    length with strictly typed elements, even where Python equality would
+    let them pass.
+    """
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return False
+        return all(
+            key in actual and _matches_json_subtree(value, actual[key])
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(expected) != len(actual):
+            return False
+        return all(
+            _matches_json_subtree(expected_item, actual_item)
+            for expected_item, actual_item in zip(expected, actual)
+        )
+    return type(expected) is type(actual) and expected == actual
 
 
 def _pool_health(

@@ -1,5 +1,11 @@
 # Client Integrations
 
+> **Machine scope: the separate RTX 3090 server.** For Monstera's two RTX 5090s,
+> use [Qwen4 OpenCode and OMP setup](clients-rtx5090-qwen4.md): port **8080**,
+> model `qwen4-35b-a3b-q4-strata-native`, four 512K slots. Do not apply the
+> port-8088/GPU2 role split below to Monstera. The OpenCode example below uses
+> an older configuration schema; the RTX 5090 guide covers OpenCode 2.x.
+
 The inference endpoint is OpenAI-compatible and is exposed through the
 authenticated gateway. Use the gateway on port 8088; do not configure clients
 to call the loopback model servers on ports 8080, 8081, or 8082.

@@ -1,8 +1,10 @@
 # Qwen3.8 vLLM TP2 Cookbook
 
-This is the operational cookbook for the deployed Qwen3.8-27B vLLM TP2 service
-on the two RTX 5090 GPUs. It replaces the former single-GPU llama.cpp Q4
-service. The original Q4 units remain installed as the rollback target.
+This is the **legacy/rollback** cookbook for Qwen3.8-27B vLLM TP2 on Monstera's
+two RTX 5090 GPUs. The active deployment is
+[Qwen4 Strata, four 512K sessions](qwen4-strata-4x512k-migration.md);
+use the [current OpenCode / OMP guide](clients-rtx5090-qwen4.md).
+The vLLM assets remain installed but disabled as the explicit rollback target.
 
 ## Service Contract
 
@@ -14,7 +16,7 @@ service. The original Q4 units remain installed as the rollback target.
 | Context limit | 262,144 tokens |
 | Backend concurrency | 3 sequences |
 | Long-input admission | Gateway C<=2 policy |
-| Client authentication | Disabled, preserving the previous endpoint behavior |
+| Client authentication | Required; retain the existing gateway token during rollback |
 
 The public gateway provides `GET /healthz`, `GET /readyz`, `GET /metrics`,
 `GET /v1/models`, and `POST /v1/chat/completions`, including SSE streaming.

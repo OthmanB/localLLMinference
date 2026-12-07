@@ -62,8 +62,12 @@ class ColdAdmissionConfig:
             "queue_depth": value.get("queue_depth", 3),
         }
         for name, item in integers.items():
-            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
-                raise ConfigurationError(f"Backend {backend_name!r} cold_admission {name} must be positive.")
+            if isinstance(item, bool) or not isinstance(item, int):
+                raise ConfigurationError(f"Backend {backend_name!r} cold_admission {name} must be an integer.")
+            minimum = 0 if name == "cold_min_input_tokens" else 1
+            if item < minimum:
+                bound = "non-negative" if minimum == 0 else "positive"
+                raise ConfigurationError(f"Backend {backend_name!r} cold_admission {name} must be {bound}.")
 
         poll_interval = value.get("poll_interval_seconds", 1.0)
         queue_timeout = value.get("queue_timeout_seconds", 900.0)
@@ -80,10 +84,6 @@ class ColdAdmissionConfig:
             raise ConfigurationError(
                 f"Backend {backend_name!r} cold_admission dispatch_running_limit must be below max_active_leases."
             )
-        if integers["max_active_leases"] > 3:
-            raise ConfigurationError(f"Backend {backend_name!r} cold_admission max_active_leases must not exceed three.")
-        if integers["queue_depth"] > 3:
-            raise ConfigurationError(f"Backend {backend_name!r} cold_admission queue_depth must not exceed three.")
 
         return cls(
             metrics_url=metrics_url,
@@ -105,6 +105,7 @@ class BackendConfig:
     models: tuple[str, ...]
     adapter: str = "openai"
     health_path: str | None = "/health"
+    health_json: dict | None = None
     api_key_env: str | None = None
     cold_admission: ColdAdmissionConfig | None = None
 
@@ -113,7 +114,7 @@ class BackendConfig:
         if not isinstance(value, dict):
             raise ConfigurationError("Each backend must be a JSON object.")
 
-        allowed = {"name", "base_url", "models", "adapter", "health_path", "api_key_env", "cold_admission"}
+        allowed = {"name", "base_url", "models", "adapter", "health_path", "health_json", "api_key_env", "cold_admission"}
         unknown = sorted(set(value) - allowed)
         if unknown:
             raise ConfigurationError(f"Backend contains unknown fields: {', '.join(unknown)}.")
@@ -123,6 +124,7 @@ class BackendConfig:
         models = value.get("models", [])
         adapter = value.get("adapter", "openai")
         health_path = value.get("health_path", "/health")
+        health_json = value.get("health_json")
         api_key_env = value.get("api_key_env")
         cold_admission = (
             None
@@ -142,6 +144,8 @@ class BackendConfig:
             not isinstance(health_path, str) or not health_path.startswith("/")
         ):
             raise ConfigurationError(f"Backend {name!r} health_path must start with '/'.")
+        if health_json is not None and (not isinstance(health_json, dict) or not health_json):
+            raise ConfigurationError(f"Backend {name!r} health_json must be a non-empty JSON object.")
         if api_key_env is not None and (not isinstance(api_key_env, str) or not api_key_env):
             raise ConfigurationError(f"Backend {name!r} api_key_env must be a non-empty string.")
 
@@ -151,6 +155,7 @@ class BackendConfig:
             models=tuple(models),
             adapter=adapter,
             health_path=health_path,
+            health_json=health_json,
             api_key_env=api_key_env,
             cold_admission=cold_admission,
         )

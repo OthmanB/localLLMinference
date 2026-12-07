@@ -4,7 +4,21 @@ Operational reference for the self-hosted AI server. Research results stay under
 `../research/`; this directory describes profile boundaries and installation
 contracts.
 
-## Active Profile
+## RTX 5090 workstation (Monstera)
+
+The active two-GPU workstation deployment is Qwen4-35B-A3B IQ4_XS with
+Strata/DFlash2: **four independent 524288-token slots**, public authenticated
+gateway **8080**, private loopback backend **18081**, model
+`qwen4-35b-a3b-q4-strata-native`. The old three-slot Qwen3.8 vLLM stack is the
+installed, disabled rollback target.
+
+- [Deployment, monitoring, and rollback](qwen4-strata-4x512k-migration.md).
+- [OpenCode and OMP setup](clients-rtx5090-qwen4.md), including current
+  configuration schemas, API-key handling, model roles and four-request capacity.
+
+This is a **different machine** from the RTX 3090 deployment below.
+
+## RTX 3090 profile (separate machine)
 
 The live three-GPU RTX 3090 profile is `flash512-qwen-single`, promoted by
 `promote_flash_512k.py` and verified through the gateway:
@@ -32,7 +46,8 @@ Profiles are mutually exclusive; there is no automatic fallback.
 ## Hardware Profiles
 
 The profile above is the canonical three-GPU RTX 3090 host layout. The
-standalone RTX 5090 profile is separate:
+standalone RTX 5090 material below is a **legacy reference**, not Monstera's
+active Qwen4 deployment:
 
 - `hardware/rtx5090/`: opt-in single-card llama.cpp reference profile.
 - It targets physical GPU 0 and loopback port 8080 on the two-RTX 5090 host.
@@ -49,7 +64,7 @@ installer assumes the three-GPU host paths, account, and topology. Do not run
 both profiles on a host until GPU, port, policy, and log ownership are
 explicitly resolved.
 
-## Gateway And Metrics
+## RTX 3090 Gateway And Metrics
 
 Clients use the authenticated OpenAI-compatible gateway on port 8088, never the
 private model ports:
@@ -99,13 +114,15 @@ profiles share GPUs. See `runbooks.md`.
 - `runbooks.md`: start, stop, recovery, profile switch, and rollback procedures.
 - `network.md`: LAN, gateway, firewall, and Tailscale access.
 - `monitoring.md`: Prometheus, exporter, and Grafana setup.
-- `clients.md`: OpenCode, Oh My Pi, and generic OpenAI-compatible client setup.
+- `clients.md`: the separate RTX 3090 host's client setup.
+- `clients-rtx5090-qwen4.md`: Monstera Qwen4 OpenCode and OMP setup.
+- `qwen4-strata-4x512k-migration.md`: current RTX 5090 deployment and rollback.
 - `deployment-record.local.md`: local topology, gate status, and acceptance record.
 
 ## Safety
 
-- Ports 8080, 8081, and 8082 remain loopback-only.
-- Port 8088 is the only inference endpoint exposed to LAN or Tailscale clients.
+- RTX 3090: ports 8080, 8081, and 8082 are private; clients use port 8088.
+- RTX 5090 Monstera: port 18081 is private; clients use authenticated port 8080.
 - Port 9108 is restricted to the Prometheus host by firewall rules.
 - Never start the retired Muse, GPU1 llamAmpere, or stock tensor-split services
   alongside `strata-flash-512k.service`; they share GPUs 0 and/or 1. Stop
@@ -114,7 +131,7 @@ profiles share GPUs. See `runbooks.md`.
   its automatic fan policy.
 - Do not put API keys, Tailscale auth keys, or GitHub credentials in this tree.
 
-## Installation
+## Installation (RTX 3090 only)
 
 Install the canonical units, then apply the active profile explicitly with the
 promotion installer (root):
