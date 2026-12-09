@@ -35,7 +35,7 @@ def backend_checks() -> dict:
             or state.get('concurrency', {}).get('serving') != 4):
         raise RuntimeError('Loaded Strata model/context/four-slot capacity differs')
     engine = http_json(PRIVATE, '/metrics')['engine']
-    expected = dict(expert_slots=10240, experts=10240, kv='int8', kv_resident=0,
+    expected = dict(expert_slots=10240, experts=10240, kv='int8', kv_resident=262144,
                     arena_mib=0, batch_slots=4, batch_groups=1, drafting='dflash2')
     if any(engine.get(key) != value for key, value in expected.items()):
         raise RuntimeError('Effective Strata residency/KV/DFlash2 configuration differs')
@@ -152,8 +152,7 @@ def configuration() -> dict:
         raise RuntimeError('Exporter configuration differs from the Strata contract')
     profile = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'run-config'
     production = json.loads(profile.read_text())
-    qualified = json.loads(Path('/home/michel/LLMs-tests/rtx5090-qwen4-bench/configs/split4-512k-gpukv.json').read_text())
-    qualified.update(model_name=MODEL, strict_model=True)
+    qualified = json.loads((ROOT / 'operations/config/ai-qwen4-strata.json').read_text())
     if production != qualified:
         raise RuntimeError('Service credential does not contain the qualified run configuration')
     return dict(status='passed', authenticated=True, model=MODEL, slots=4, context_tokens=524288)
@@ -208,8 +207,18 @@ def protocol_checks() -> dict:
     return dict(nonstream=True, tool_call=True)
 
 
-def full_acceptance() -> dict:
+def unsafe_sample(row: dict) -> bool:
+    # A5000 firmware targets 84 C and reports a 90 C maximum operating temperature.
+    return (len(row['gpus']) != 2 or any(g['temperature_c'] >= 88 for g in row['gpus'])
+            or row['cpu_temperature_c'] >= 85 or row['mem_available'] < 64 * 2**30
+            or row['process_tree_swap'] > 0 or row['process_tree_pss'] <= 0)
+
+
+def full_acceptance(*, target_tokens: int = 515000, followup_tokens: int = 8192) -> dict:
     from qwen4_strata_capacity_benchmark import prompt_for, sample, stream_request
+    if (target_tokens < 512 or followup_tokens < 2
+            or target_tokens + 256 + followup_tokens + 512 > 524288):
+        raise ValueError('Acceptance prompt and continuations must fit the 524288-token window')
     configuration()
     public_checks(MODEL)
     protocols = protocol_checks()
@@ -225,10 +234,12 @@ def full_acceptance() -> dict:
                 row = sample(SimpleNamespace(pid=pid), PRIVATE)
                 row['engine_metrics'] = {'engine': row.get('engine_metrics', {}).get('engine', {})}
                 samples.append(row)
-                if (len(row['gpus']) != 2 or any(g['temperature_c'] >= 80 for g in row['gpus'])
-                        or row['cpu_temperature_c'] >= 85 or row['mem_available'] < 64 * 2**30
-                        or row['process_tree_swap'] > 0 or row['process_tree_pss'] <= 0):
-                    raise RuntimeError('GPU/CPU temperature, memory availability or process swap stop threshold')
+                if unsafe_sample(row):
+                    readings = dict(gpus=row['gpus'], cpu_temperature_c=row['cpu_temperature_c'],
+                                    mem_available_gib=row['mem_available'] / 2**30,
+                                    process_tree_swap=row['process_tree_swap'],
+                                    process_tree_pss=row['process_tree_pss'])
+                    raise RuntimeError('Safety threshold reached: ' + json.dumps(readings))
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 print('Acceptance safety stop: ' + type(error).__name__ + ': ' + str(error), file=sys.stderr, flush=True)
                 # Exit this probe immediately. The supervising root transaction restores vLLM;
@@ -239,17 +250,17 @@ def full_acceptance() -> dict:
     sampler.start()
     try:
         nonce = str(time.time_ns())
-        prompts = [prompt_for(PRIVATE, 515000, slot, nonce)[0] for slot in range(4)]
+        prompts = [prompt_for(PRIVATE, target_tokens, slot, nonce)[0] for slot in range(4)]
         barrier = threading.Barrier(4)
         headers = auth_headers()
         with ThreadPoolExecutor(max_workers=4) as workers:
             futures = [workers.submit(stream_request, PUBLIC, MODEL, prompt, 256, barrier,
-                                      slot, 600, headers=headers) for slot, prompt in enumerate(prompts)]
+                                      slot, 1800, headers=headers) for slot, prompt in enumerate(prompts)]
             cold = [future.result() for future in futures]
         if any(row['status'] != 'passed' for row in cold):
             raise RuntimeError('A public near-full cold request failed')
         for row in cold:
-            if (abs(row['usage']['prompt_tokens'] - 515000) > 256
+            if (abs(row['usage']['prompt_tokens'] - target_tokens) > 256
                     or row['usage'].get('prompt_tokens_details', {}).get('cached_tokens', 0)):
                 raise RuntimeError('Cold input was truncated or unexpectedly cached')
         barrier = threading.Barrier(4)
@@ -259,12 +270,12 @@ def full_acceptance() -> dict:
                 history = [{'role': 'user', 'content': prompt},
                            {'role': 'assistant', 'content': previous['response_text']},
                            {'role': 'user', 'content': 'Continue with much more Python code. Do not summarize; elaborate the implementation.'}]
-                futures.append(workers.submit(stream_request, PUBLIC, MODEL, history, 8192,
-                                              barrier, slot, 600, headers=headers))
+                futures.append(workers.submit(stream_request, PUBLIC, MODEL, history, followup_tokens,
+                                              barrier, slot, 1800, headers=headers))
             warm = [future.result() for future in futures]
         for row in warm:
             if (row['status'] != 'passed'
-                    or row['usage'].get('prompt_tokens_details', {}).get('cached_tokens', 0) < 515000 - 256
+                    or row['usage'].get('prompt_tokens_details', {}).get('cached_tokens', 0) < target_tokens - 256
                     or row['usage']['total_tokens'] > 524288):
                 raise RuntimeError('An independent near-full prefix was lost, truncated, or over context')
         overlap = max(row['first_token'] for row in warm) < min(row['last_token'] for row in warm)
@@ -278,6 +289,7 @@ def full_acceptance() -> dict:
         for row in cold + warm:
             row.pop('response_text', None)
         return dict(status='passed', model=MODEL, sessions=4, context_tokens=524288,
+                    target_tokens=target_tokens, followup_tokens=followup_tokens,
                     cold_requests=cold, followup_requests=warm, all_decode_intervals_overlap=overlap,
                     aggregate_generation_window_tok_s=count / interval,
                     protocol_checks=protocols, exporter_checks=exported, samples=samples)
@@ -290,6 +302,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=('configuration', 'backend', 'public', 'idle', 'full'), required=True)
     parser.add_argument('--model', default=MODEL)
+    parser.add_argument('--target-tokens', type=int, default=515000,
+                        help='acceptance prompt size; allocation remains 524288 tokens per slot')
+    parser.add_argument('--followup-tokens', type=int, default=8192)
     args = parser.parse_args()
     if args.mode == 'configuration':
         result = configuration()
@@ -302,7 +317,7 @@ def main() -> None:
     else:
         if args.model != MODEL:
             parser.error('Full acceptance is restricted to the prepared Qwen4 model')
-        result = full_acceptance()
+        result = full_acceptance(target_tokens=args.target_tokens, followup_tokens=args.followup_tokens)
     print(json.dumps(result), flush=True)
 
 

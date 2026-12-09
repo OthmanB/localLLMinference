@@ -31,6 +31,9 @@ from ai_metrics_exporter import (
     parse_freetoken_stats,
     parse_llama_metrics,
     parse_strata_metrics,
+    parse_strata_stats,
+    read_nvidia_process_memory,
+    read_systemd_unit_pids,
     parse_vllm_metrics,
     retain_nonzero_rate,
     validate_backend_gpu_ownership,
@@ -695,6 +698,9 @@ class StrataMetricsTest(unittest.TestCase):
         *,
         health_error: bool = False,
         backends: dict[str, dict[str, object]] | None = None,
+        stats: dict | None = None,
+        stats_error: bool = False,
+        process_error: bool = False,
     ) -> str:
         llama_metrics = "\n".join(
             [
@@ -726,6 +732,10 @@ class StrataMetricsTest(unittest.TestCase):
         def fetch(url: str) -> str:
             if url == "http://127.0.0.1:18081/metrics/prometheus":
                 return self.strata_metrics()
+            if url == "http://127.0.0.1:18081/metrics?requests=all":
+                if stats_error:
+                    raise OSError("statistics endpoint unreachable")
+                return json.dumps(self.stats_document() if stats is None else stats)
             if url == "http://127.0.0.1:18081/v1/status":
                 if health_error:
                     raise OSError("health endpoint unreachable")
@@ -752,7 +762,14 @@ class StrataMetricsTest(unittest.TestCase):
             "ai_metrics_exporter.read_nvidia_gpus", return_value=gpus
         ), patch("ai_metrics_exporter.fetch_metrics", side_effect=fetch), patch(
             "ai_metrics_exporter.read_cpu_profiler", return_value=None
-        ), patch("ai_metrics_exporter.read_proc_stat_cpu", return_value=None):
+        ), patch("ai_metrics_exporter.read_proc_stat_cpu", return_value=None), patch(
+            "ai_metrics_exporter.read_nvidia_process_memory",
+            return_value={("gpu-0", 111): 2 * 2**30, ("gpu-1", 112): 3 * 2**30,
+                          ("gpu-0", 999): 100 * 2**30},
+        ), patch(
+            "ai_metrics_exporter.read_systemd_unit_pids", return_value={111, 112},
+            side_effect=OSError("service cgroup unavailable") if process_error else None,
+        ):
             state = MetricsState(backends, CostAccounting.disabled())
         return state.get()
 
@@ -969,6 +986,107 @@ class StrataMetricsTest(unittest.TestCase):
         self.assertFalse(json_subtree_match({"a": [1, 2]}, {"a": [1]}))
         self.assertTrue(json_subtree_match({"a": [True, 1]}, {"a": [True, 1]}))
         self.assertFalse(json_subtree_match({"a": [1, True]}, {"a": [True, 1]}))
+
+    def stats_document(self) -> dict:
+        return {
+            "engine": {"model": self.MODEL, "context": 524288, "batch_slots": 4, "gen": 2},
+            "live": {"slots": [
+                {"state": "idle", "held_tokens": 131072},
+                {"state": "reading", "prompt_tokens": 65536, "generated": 0},
+                {"state": "decoding", "prompt_tokens": 8192, "generated": 128},
+                {"state": "idle", "held_tokens": 0},
+            ]},
+            "requests": [
+                {"gen": 2, "finish": "stop", "duration_s": 10, "first_engine_token_s": 1},
+                {"gen": 2, "finish": "length", "duration_s": 20, "first_engine_token_s": 3},
+                {"gen": 1, "finish": "stop", "duration_s": 500, "first_engine_token_s": 100},
+                {"gen": 2, "finish": "cancel", "duration_s": 999, "first_engine_token_s": 999},
+            ],
+            "hardware": {"gpu_mem_used": 100 * 2**30},
+        }
+
+    def telemetry_backend(self) -> dict:
+        return self.backend(stats_url="http://127.0.0.1:18081/metrics?requests=all",
+                            systemd_unit="ai-qwen4-strata.service")
+
+    def test_strata_stats_publish_context_occupancy_and_current_successful_latency(self) -> None:
+        output = parse_strata_stats(self.stats_document(), self.labels(), set())
+        labels = f'{{host_id="test",model="{self.MODEL}",gpu="0",gpu_uuid="gpu-0",runtime="strata"}}'
+        for metric, value in {
+            "ai_model_context_tokens": 524288.0,
+            "ai_model_kv_capacity_tokens": 2097152.0,
+            "ai_model_kv_used_tokens": 204928.0,
+            "ai_model_request_p95_seconds": 20.0,
+            "ai_model_ttft_seconds": 2.0,
+        }.items():
+            self.assertIn(f"{metric}{labels} {value}", output)
+        self.assertFalse(any(line.startswith("ai_model_vram_bytes{") for line in output))
+
+    def test_strata_unknown_latency_and_incomplete_slots_are_not_reported_as_zero(self) -> None:
+        stats = self.stats_document()
+        stats["live"]["slots"] = []
+        stats["requests"] = [{"gen": 2, "finish": "stop", "duration_s": None,
+                              "first_engine_token_s": float("nan")}]
+        output = parse_strata_stats(stats, self.labels(), set())
+        for name in ("ai_model_ttft_seconds{", "ai_model_request_p95_seconds{", "ai_model_kv_used_tokens{"):
+            self.assertFalse(any(line.startswith(name) for line in output))
+        self.assertTrue(any(line.startswith("ai_model_context_tokens{") for line in output))
+
+    def test_strata_telemetry_scrape_excludes_other_gpu_processes_and_exports_both_cards(self) -> None:
+        body = self.scrape_body(backends={"qwen4_strata": self.telemetry_backend()})
+        for gpu, value in ((0, 2 * 2**30), (1, 3 * 2**30)):
+            labels = f'{{host_id="unconfigured",model="{self.MODEL}",gpu="{gpu}",gpu_uuid="gpu-{gpu}",runtime="strata"}}'
+            self.assertIn(f"ai_model_vram_bytes{labels} {float(value)}", body)
+        self.assertIn(f'ai_backend_stats_up{{backend="qwen4_strata",model="{self.MODEL}"}} 1', body)
+        self.assertIn(f'ai_backend_process_metrics_up{{backend="qwen4_strata",model="{self.MODEL}"}} 1', body)
+        self.assertIn("ai_model_kv_used_tokens{", body)
+        self.assertIn("ai_model_request_p95_seconds{", body)
+
+    def test_strata_unavailable_stats_do_not_hide_healthy_counters_or_invent_gauges(self) -> None:
+        for stats, unavailable in ((None, True), ({"engine": {"model": "different-model"}}, False)):
+            with self.subTest(stats=stats, unavailable=unavailable):
+                body = self.scrape_body(backends={"qwen4_strata": self.telemetry_backend()},
+                                        stats=stats, stats_error=unavailable)
+                self.assertIn(f'ai_backend_up{{backend="qwen4_strata",model="{self.MODEL}"}} 1', body)
+                self.assertIn(f'ai_backend_stats_up{{backend="qwen4_strata",model="{self.MODEL}"}} 0', body)
+                self.assertIn("ai_model_completion_tokens_total{", body)
+                self.assertNotIn("ai_model_context_tokens{", body)
+                self.assertNotIn("ai_model_ttft_seconds{", body)
+
+    def test_strata_unavailable_process_data_does_not_substitute_whole_device_vram(self) -> None:
+        body = self.scrape_body(backends={"qwen4_strata": self.telemetry_backend()}, process_error=True)
+        self.assertIn(f'ai_backend_process_metrics_up{{backend="qwen4_strata",model="{self.MODEL}"}} 0', body)
+        self.assertNotIn("ai_model_vram_bytes{", body)
+        self.assertIn("ai_model_context_tokens{", body)
+
+    def test_nvidia_process_allocation_is_parsed_per_uuid_and_pid(self) -> None:
+        with patch("ai_metrics_exporter.subprocess.check_output",
+                   return_value="111, gpu-a, 2048\n111, gpu-b, 3072\n999, gpu-a, 100\n"):
+            self.assertEqual(read_nvidia_process_memory(),
+                             {("gpu-a", 111): 2 * 2**30, ("gpu-b", 111): 3 * 2**30,
+                              ("gpu-a", 999): 100 * 2**20})
+        with patch("ai_metrics_exporter.subprocess.check_output", return_value="111, gpu-a, N/A\n"):
+            with self.assertRaises(ValueError):
+                read_nvidia_process_memory()
+
+    def test_model_process_membership_comes_from_its_dedicated_cgroup(self) -> None:
+        with patch("ai_metrics_exporter.subprocess.check_output",
+                   return_value="/system.slice/model.service\n"), patch.object(Path, "read_text",
+                                                                              return_value="111\n112\n"):
+            self.assertEqual(read_systemd_unit_pids("model.service"), {111, 112})
+        with patch("ai_metrics_exporter.subprocess.check_output", return_value="\n"):
+            with self.assertRaisesRegex(ValueError, "dedicated cgroup"):
+                read_systemd_unit_pids("model.service")
+
+    def test_telemetry_inputs_require_strata_and_nonempty_values(self) -> None:
+        for field in ("stats_url", "systemd_unit"):
+            for value in ("", None, 1):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        validate_backend_metrics_format({"backend": self.backend(**{field: value})})
+            with self.assertRaises(ValueError):
+                validate_backend_metrics_format({"backend": self.backend(metrics_format=None,
+                                                                         **{field: "configured"})})
 
 
 class ThroughputRetentionTest(unittest.TestCase):

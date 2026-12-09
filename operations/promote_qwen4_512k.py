@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the qualified dual-5090 Qwen4 profile; activate only on explicit request."""
+"""Install the dual-A5000 Qwen4 RAM-KV profile; retain the historical vLLM cutover."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,6 +29,7 @@ STAGED = STATE / 'qwen4-strata-staged.json'
 CURRENT = STATE / 'qwen4-strata-activation.json'
 CONTROL = STATE / 'qwen4-strata-control.py'
 RECOVERY_UNIT = 'ai-qwen4-strata-recovery.service'
+FAN_UNIT = 'nvidia-a5000-fan-control.service'
 LOCK = Path('/run/lock/ai-qwen4-strata-cutover.lock')
 MODEL = 'qwen4-35b-a3b-q4-strata-native'
 OLD_MODEL = 'qwen3.8-27b-q4-gpukv-native'
@@ -35,7 +37,7 @@ OLD = tuple('ai-qwen3.8-vllm-tp2' + s + '.service' for s in ('', '-gateway', '-m
 NEW = tuple('ai-qwen4-strata' + s + '.service' for s in ('', '-gateway', '-metrics', '-monitor@0', '-monitor@1'))
 TEMPLATES = ('ai-qwen4-strata.service', 'ai-qwen4-strata-gateway.service',
              'ai-qwen4-strata-metrics.service', 'ai-qwen4-strata-monitor@.service',
-             RECOVERY_UNIT)
+             RECOVERY_UNIT, FAN_UNIT)
 VALIDATOR = ROOT / 'tools/qwen4_strata_live_validation.py'
 ACCEPTANCE_UNIT = 'ai-qwen4-strata-acceptance.service'
 TRANSACTION_UNIT = 'ai-qwen4-strata-migration'
@@ -135,24 +137,20 @@ def wait_for(check, seconds: float, description: str) -> None:
 
 def input_paths() -> list[Path]:
     cfg = json.loads((ROOT / 'operations/config/ai-qwen4-strata.json').read_text())
-    qualified = json.loads((BENCH / 'configs/split4-512k-gpukv.json').read_text())
-    qualified.update(model_name=MODEL, strict_model=True)
-    if cfg != qualified:
-        raise RuntimeError('Production config differs from the qualified four-slot profile')
-    proof = BENCH / 'runs/split4-512k-gpukv-full515k/result.json'
-    result = json.loads(proof.read_text())
-    engine = result['effective_engine']
-    qualified_result = dict(result['config'], model_name=MODEL, strict_model=True)
-    if qualified_result != cfg:
-        raise RuntimeError('Deployment profile differs from the actual measured run')
-    if (result['status'] != 'passed' or not result['all_decode_intervals_overlap']
-            or result['sessions'] != 4 or result['target_tokens'] != 515000
-            or engine['expert_slots'] != 10240 or engine['experts'] != 10240
-            or engine['kv'] != 'int8' or engine['kv_resident'] != 0 or engine['arena_mib'] != 0):
-        raise RuntimeError('The four-session qualification record is not valid')
-    paths = [ROOT / 'operations/promote_qwen4_512k.py', VALIDATOR, proof, BENCH / 'models/manifest.json',
+    expected = {'--max-context': '524288', '--prefill': '1024', '--kv': 'int8',
+                '--kv-resident': '262144', '--expert-cache': '10240', '--batch-groups': '1'}
+    if (cfg.get('gpu') != [0, 1] or cfg.get('layer_split') != '20'
+            or cfg.get('parallel') != 4 or cfg.get('fit_max_tokens') is not False
+            or cfg.get('model_name') != MODEL or cfg.get('strict_model') is not True
+            or any(flag not in cfg['args'] or cfg['args'][cfg['args'].index(flag) + 1] != value
+                   for flag, value in expected.items())):
+        raise RuntimeError('Production config differs from the four-slot 512K INT8 RAM-KV profile')
+    # The old 5090 all-GPU benchmark does not qualify this hardware/profile.
+    # Actual public full-context acceptance is required after activation.
+    paths = [ROOT / 'operations/promote_qwen4_512k.py', VALIDATOR, BENCH / 'models/manifest.json',
              ROOT / 'tools/qwen4_strata_capacity_benchmark.py',
              ROOT / 'tools/qwen_gpu_monitor.py', ROOT / 'tools/ai_metrics_exporter.py',
+             ROOT / 'tools/nvidia_fan_control.py',
              ROOT / 'tools/ai_cost_accounting.py', ROOT / 'tools/ai_cpu_power_profiler.py',
              ROOT / 'operations/deploy-qwen4-strata-cutover.sh']
     for flag in ('--native', '--native-dense-gguf', '--ple-gguf', '--expert-profile', '--draft-model'):
@@ -258,7 +256,7 @@ def stage() -> None:
     atomic_write(CONTROL, (ROOT / 'operations/promote_qwen4_512k.py').read_text())
     paths.append(CONTROL)
     run('systemctl', 'daemon-reload')
-    run('systemd-analyze', 'verify', *NEW, RECOVERY_UNIT)
+    run('systemd-analyze', 'verify', *NEW, RECOVERY_UNIT, FAN_UNIT)
     validation = validator('configuration')
     log('Sealing the prepared runtime and model files once; no model copy or service restart.')
     records = seal(sorted(set(paths)))
@@ -266,6 +264,45 @@ def stage() -> None:
                       files=records, inputs=inputs, configuration=validation))
     verify_old()
     log(f'Staged {MODEL}: four 524288-token slots; original vLLM remains running. Nothing enabled.')
+
+
+def update_stopped() -> None:
+    """Replace an installed, stopped Qwen4 profile without reviving the old stack."""
+    if (any(active(unit) for unit in NEW[:2])
+            or any(active(unit) or enabled(unit) for unit in OLD)):
+        raise RuntimeError('Hardware update requires stopped Qwen4 backend/gateway and disabled, stopped legacy units')
+    private = [ENV / name for name in ('ai-qwen4-strata.json', 'ai-qwen4-strata-gateway.env',
+               'ai-qwen4-strata-gateway-key.env', 'ai-qwen4-strata-metrics.env')]
+    if not all(path.is_file() for path in private):
+        raise RuntimeError('Existing private Qwen4 configuration and credentials are required')
+    input_paths()
+    backup = STATE / ('qwen4-a5000-backup-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
+    backup.mkdir(mode=0o700, parents=True)
+    for path in [*private, *(UNITS / name for name in TEMPLATES), CONTROL, STAGED, CURRENT]:
+        if path.is_file():
+            shutil.copy2(path, backup / path.name)
+    save(backup / 'unit-states.json', {unit: dict(active=active(unit), enabled=enabled(unit))
+                                      for unit in (*NEW, RECOVERY_UNIT, FAN_UNIT, 'nvidia-qwen3.8-gpu-policy.service')})
+    run('systemctl', 'stop', NEW[2], NEW[3], NEW[4], timeout=120)
+    for name in TEMPLATES:
+        atomic_write(UNITS / name, (ROOT / 'operations/systemd' / name).read_text(), 0o644)
+    atomic_write(ENV / 'ai-qwen4-strata.json', (ROOT / 'operations/config/ai-qwen4-strata.json').read_text())
+    for suffix in ('gateway', 'metrics'):
+        target = ENV / f'ai-qwen4-strata-{suffix}.env'
+        template = ROOT / f'operations/config/ai-qwen4-strata-{suffix}.env'
+        atomic_write(target, merge_env(target.read_text(), template.read_text()))
+    atomic_write(CONTROL, (ROOT / 'operations/promote_qwen4_512k.py').read_text())
+    run('systemctl', 'disable', '--now', 'nvidia-qwen3.8-gpu-policy.service', RECOVERY_UNIT)
+    run('systemctl', 'stop', 'nvidia-qwen3.8-gpu0-policy.service')
+    run('systemctl', 'reset-failed', 'nvidia-qwen3.8-gpu-policy.service', NEW[0], check=False)
+    run('systemctl', 'daemon-reload')
+    run('systemd-analyze', 'verify', *NEW, RECOVERY_UNIT, FAN_UNIT)
+    validation = validator('configuration')
+    run('systemctl', 'enable', '--now', FAN_UNIT)
+    save(STATE / 'qwen4-strata-hardware-update.json',
+         dict(profile='a5000-qwen4-strata-4x512k-ramkv', backup=str(backup),
+              prepared_at=datetime.now(timezone.utc).isoformat(), configuration=validation))
+    log(f'Installed four 524288-token RAM-KV slots; backend remains stopped. Private backup: {backup}')
 
 
 def private_ready() -> None:
@@ -353,18 +390,19 @@ def activate() -> None:
         wait_idle(OLD_MODEL)
         run('systemctl', 'stop', OLD[3], OLD[4], OLD[2], OLD[0], timeout=180)
         memory = run('nvidia-smi', '--query-gpu=memory.free', '--format=csv,noheader,nounits').stdout
-        if len(memory.splitlines()) != 2 or min(map(float, memory.splitlines())) < 30000:
-            raise RuntimeError('Less than 30000 MiB free on either GPU after draining vLLM; refusing to disturb other GPU users')
+        if len(memory.splitlines()) != 2 or min(map(float, memory.splitlines())) < 22000:
+            raise RuntimeError('Less than 22000 MiB free on either GPU after draining vLLM; refusing to disturb other GPU users')
         run('systemctl', 'start', NEW[0], timeout=360)
-        wait_for(private_ready, 300, 'loaded Strata, full GPU residency and loopback listener')
+        wait_for(private_ready, 300, 'loaded Strata, full GPU experts, streamed INT8 KV and loopback listener')
         run('systemctl', 'start', NEW[1], NEW[2], NEW[3], NEW[4], timeout=180)
         wait_for(lambda: validator('public'), 60, 'authenticated public readiness/model listing')
         log('Validating four near-full contexts through the authenticated gateway, including retained-prefix continuations.')
-        snapshot['acceptance'] = validator('full', timeout=900)
+        snapshot['acceptance'] = validator('full', timeout=2400)
         for unit in OLD:
             run('systemctl', 'disable', unit)
         for unit in NEW:
             run('systemctl', 'enable', unit)
+        run('systemctl', 'enable', FAN_UNIT)
         snapshot.update(needs_recovery=False, completed=True)
         save(CURRENT, snapshot)
         log(f'Migration accepted: {MODEL}, four independent 524288-token slots. Old assets retained for rollback.')
@@ -406,6 +444,8 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true', help='inspect prepared inputs without installation')
     modes.add_argument('--activate', action='store_true', help='supervised, drained cutover with full public acceptance and automatic rollback')
+    modes.add_argument('--update-stopped', action='store_true',
+                       help='install the RAM-KV profile on the stopped, already-migrated Qwen4 stack')
     modes.add_argument('--rollback', action='store_true', help='supervised restoration of the original vLLM stack')
     modes.add_argument('--activate-supervised', action='store_true', help=argparse.SUPPRESS)
     modes.add_argument('--rollback-supervised', action='store_true', help=argparse.SUPPRESS)
@@ -431,6 +471,8 @@ def main() -> None:
             activate()
         elif args.rollback_supervised or args.recover:
             recover(explicit=args.rollback_supervised)
+        elif args.update_stopped:
+            update_stopped()
         else:
             stage()
 

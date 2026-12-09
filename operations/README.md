@@ -4,15 +4,24 @@ Operational reference for the self-hosted AI server. Research results stay under
 `../research/`; this directory describes profile boundaries and installation
 contracts.
 
-## RTX 5090 workstation (Monstera)
+## RTX A5000 workstation (Monstera)
 
 The active two-GPU workstation deployment is Qwen4-35B-A3B IQ4_XS with
-Strata/DFlash2: **four independent 524288-token slots**, public authenticated
-gateway **8080**, private loopback backend **18081**, model
-`qwen4-35b-a3b-q4-strata-native`. The old three-slot Qwen3.8 vLLM stack is the
-installed, disabled rollback target.
+Strata/DFlash2: **four independent 524288-token slots**, INT8 KV streamed from
+host RAM, public authenticated gateway **8080**, private loopback backend
+**18081**, model `qwen4-35b-a3b-q4-strata-native`. Two 24 GiB RTX A5000s replaced
+the RTX 5090s. The old GPU power/fan policy is disabled; the cards retain their
+native 230 W limits. A separate `nvidia-a5000-fan-control.service` sets both
+fans to a constant 85% at boot, before Strata, without changing power limits.
+The installed, disabled Qwen3.8 vLLM stack is historical and is not qualified
+as a rollback target on these cards.
 
-- [Deployment, monitoring, and rollback](qwen4-strata-4x512k-migration.md).
+The runbook records bounded speed measurements and boot validation commands.
+DIMM temperatures are not monitored, and reported RAM overheating means sustained
+RAM thermal safety remains unqualified; avoid further long stress tests until
+monitoring and cooling are addressed.
+
+- [Deployment and monitoring](qwen4-strata-4x512k-migration.md).
 - [OpenCode and OMP setup](clients-rtx5090-qwen4.md), including current
   configuration schemas, API-key handling, model roles and four-request capacity.
 
@@ -116,13 +125,13 @@ profiles share GPUs. See `runbooks.md`.
 - `monitoring.md`: Prometheus, exporter, and Grafana setup.
 - `clients.md`: the separate RTX 3090 host's client setup.
 - `clients-rtx5090-qwen4.md`: Monstera Qwen4 OpenCode and OMP setup.
-- `qwen4-strata-4x512k-migration.md`: current RTX 5090 deployment and rollback.
+- `qwen4-strata-4x512k-migration.md`: current RTX A5000 RAM-KV deployment and historical migration.
 - `deployment-record.local.md`: local topology, gate status, and acceptance record.
 
 ## Safety
 
 - RTX 3090: ports 8080, 8081, and 8082 are private; clients use port 8088.
-- RTX 5090 Monstera: port 18081 is private; clients use authenticated port 8080.
+- RTX A5000 Monstera: port 18081 is private; clients use authenticated port 8080.
 - Port 9108 is restricted to the Prometheus host by firewall rules.
 - Never start the retired Muse, GPU1 llamAmpere, or stock tensor-split services
   alongside `strata-flash-512k.service`; they share GPUs 0 and/or 1. Stop

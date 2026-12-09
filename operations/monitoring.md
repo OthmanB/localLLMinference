@@ -4,6 +4,72 @@ Prometheus and Grafana run on the monitoring host. The AI server exporter listen
 on port 9108 and combines llama.cpp, `nvidia-smi`, host-memory, energy,
 electricity-cost, and API-equivalent-cost metrics.
 
+## RTX A5000 workstation (Monstera)
+
+Prometheus and Grafana run on `rtx-4000-test`. Monstera's boot-enabled
+`ai-qwen4-strata-metrics.service` exports on `100.114.27.79:9108`; keep the
+historical Prometheus job name `ai-rtx5090-vllm-tp2`. The active profile is
+`a5000-qwen4-strata-4x512k-ramkv`, with model
+`qwen4-35b-a3b-q4-strata-native` and host ID `monstera-rtx5090`.
+
+The Monstera dashboard UID is `ai-serving-monstera`; its title still contains
+the historical vLLM TP2 name. Its KV cache (panel 9), Latency (panel 11), and
+Model context / VRAM (panel 13) queries use the normalized `ai_model_*` metrics
+with `job="ai-rtx5090-vllm-tp2"`. These selectors remain valid for Strata.
+Do not replace this dashboard with the separate RTX 3090 dashboard or rename
+the scrape job to repair missing series.
+
+Strata's `/metrics/prometheus` contains counters and throughput, but not the
+context, KV occupancy, or request-latency gauges. The exporter therefore also
+reads the configured `stats_url`, `/metrics?requests=all`, without sending
+inference requests. It exposes:
+
+| Metric | Meaning |
+|---|---|
+| `ai_model_context_tokens` | Per-request window: 524288 tokens |
+| `ai_model_kv_capacity_tokens` | Four logical serving windows: 2097152 tokens total |
+| `ai_model_kv_used_tokens` | Sum of idle-slot held tokens and active-slot assigned prompt/generated tokens |
+| `ai_model_ttft_seconds` | Mean first-engine-token time over retained successful requests, including engine queue and prefill but not gateway waiting |
+| `ai_model_request_p95_seconds` | Nearest-rank p95 duration of retained successful requests from the current engine generation |
+| `ai_model_vram_bytes` | Actual GPU allocation of processes in the configured model service's cgroup, per GPU |
+
+KV occupancy is logical token occupancy in the runtime's exposed serving slots,
+not allocated GPU bytes, KV cache hit rate, or the size of the resident GPU KV
+window. The solo/staging state is not an extra public serving slot.
+Latency uses Strata's bounded retained history (up to 500 finished requests);
+cancelled/error requests and older engine generations are excluded. Missing
+observations are omitted rather than reported as zero.
+
+The backend's `systemd_unit` is `ai-qwen4-strata.service`. CUDA process
+allocations come from `nvidia-smi` and are matched against that unit's
+`cgroup.procs`; unrelated GPU processes are not charged to the model.
+`ai_gpu_memory_used_bytes` remains whole-device usage, which can be higher.
+`ai_backend_stats_up` and `ai_backend_process_metrics_up` distinguish unavailable
+JSON/process telemetry from a healthy counter scrape. A failed optional input
+does not hide otherwise healthy token counters.
+
+Useful panel queries, scoped to this host:
+
+```promql
+ai_model_context_tokens{host_id="monstera-rtx5090"}
+ai_model_vram_bytes{host_id="monstera-rtx5090"} / 1024^3
+100 * ai_model_kv_used_tokens{host_id="monstera-rtx5090"}
+  / ai_model_kv_capacity_tokens{host_id="monstera-rtx5090"}
+ai_model_ttft_seconds{host_id="monstera-rtx5090"}
+ai_model_request_p95_seconds{host_id="monstera-rtx5090"}
+```
+
+After installing the reviewed exporter and merging the public metrics overlay
+into the existing private environment, restart **only**
+`ai-qwen4-strata-metrics.service`. Do not restart inference, alter fan settings,
+run a long benchmark, or overwrite a remote custom dashboard to repair metric
+delivery. Confirm local series first, then query Prometheus at
+`http://rtx-4000-test:9090/api/v1/query`. `up=1` with absent individual metric
+families indicates a telemetry/parser gap, not necessarily a network failure.
+Grafana dashboard inspection/import requires authenticated access.
+
+## RTX 3090 host profile
+
 The active serving profile is `flash512-qwen-single`, reported by
 `ai_serving_profile_info{profile="flash512-qwen-single"}`. Expected model
 labels are:

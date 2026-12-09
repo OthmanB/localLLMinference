@@ -43,10 +43,13 @@ profile for physical GPU 0 on the two-RTX 5090 workstation. It is not a value
 accepted by `qwen-profile-switch.sh`, does not install the gateway, and must
 not be activated concurrently with a service that owns that GPU or port.
 
-The dual-5090 workstation now serves **Qwen4 IQ4_XS + Strata/DFlash2**, four
-independent 524288-token windows, through authenticated port **8080**.
-Use the [migration/rollback runbook](operations/qwen4-strata-4x512k-migration.md)
-and [OpenCode / OMP client setup](operations/clients-rtx5090-qwen4.md).
+The workstation now uses **two RTX A5000s** for Qwen4 IQ4_XS + Strata/DFlash2,
+four independent 524288-token windows with INT8 KV streamed from host RAM,
+through authenticated port **8080**.
+The [deployment runbook](operations/qwen4-strata-4x512k-migration.md) records
+the final KV/fan settings, boot service checks, bounded prefill/decode measurements,
+and CPU/RAM thermal limitations. Client setup is in the
+[OpenCode / OMP guide](operations/clients-rtx5090-qwen4.md).
 The older single-card llama.cpp material is a legacy reference, not the active
 workstation deployment. The separate RTX 3090 host remains on its own profiles.
 

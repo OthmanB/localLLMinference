@@ -1,0 +1,17 @@
+[Unit]
+Description=Set both RTX A5000 GPU fans to 85 percent
+Wants=nvidia-persistenced.service
+After=nvidia-persistenced.service
+ConditionPathExists=/usr/bin/python3
+ConditionPathExists=/dev/nvidiactl
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/michel/LLMs-tests/localLLMinference/tools/nvidia_fan_control.py --gpu 0 --speed 85
+ExecStart=/usr/bin/python3 /home/michel/LLMs-tests/localLLMinference/tools/nvidia_fan_control.py --gpu 1 --speed 85
+TimeoutStartSec=30s
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

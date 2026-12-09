@@ -1,12 +1,13 @@
-# RTX 5090 Qwen4 clients: OpenCode and Oh My Pi
+# Monstera Qwen4 clients: OpenCode and Oh My Pi
 
-These instructions target **Monstera, the two-RTX 5090 workstation**, after the
-[Qwen4 Strata migration](qwen4-strata-4x512k-migration.md). They do not change
-the separate RTX 3090 machine or its port-8088 providers in [clients.md](clients.md).
+These instructions target **Monstera, now using two RTX A5000s**, with the
+[Qwen4 Strata RAM-KV profile](qwen4-strata-4x512k-migration.md). The GPU replacement
+does not change its API, model ID, or four 512K windows, nor the separate RTX
+3090 machine's port-8088 providers in [clients.md](clients.md).
 
 ## Endpoint, credentials, and capacity
 
-| Setting | RTX 5090 value |
+| Setting | Monstera value |
 |---|---|
 | Remote/Tailscale API base | `http://100.114.27.79:8080/v1` |
 | Same-machine API base | `http://127.0.0.1:8080/v1` |

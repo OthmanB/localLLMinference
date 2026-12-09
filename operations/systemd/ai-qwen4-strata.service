@@ -1,9 +1,8 @@
 [Unit]
-Description=Private Qwen4-35B-A3B IQ4_XS Strata/DFlash2, four 512K slots
-Wants=network-online.target nvidia-persistenced.service
+Description=Private Qwen4-35B-A3B IQ4_XS Strata/DFlash2, four 512K RAM-KV slots
+Wants=network-online.target nvidia-persistenced.service nvidia-a5000-fan-control.service
 Wants=ai-qwen4-strata-gateway.service ai-qwen4-strata-metrics.service ai-qwen4-strata-monitor@0.service ai-qwen4-strata-monitor@1.service
-After=network-online.target nvidia-persistenced.service nvidia-qwen3.8-gpu0-policy.service
-Requires=nvidia-qwen3.8-gpu0-policy.service
+After=network-online.target nvidia-persistenced.service nvidia-a5000-fan-control.service
 Conflicts=ai-qwen3.8-vllm-tp2.service llama-qwen3.8-q4-native.service
 Before=ai-qwen4-strata-gateway.service
 StartLimitIntervalSec=300

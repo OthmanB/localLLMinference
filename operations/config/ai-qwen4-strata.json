@@ -40,7 +40,7 @@
     "--ple-io",
     "direct",
     "--prefill",
-    "2048",
+    "1024",
     "--no-prefill-borrow",
     "--draft",
     "dflash2",
@@ -79,7 +79,7 @@
     "--kv",
     "int8",
     "--kv-resident",
-    "0",
+    "262144",
     "--batch-groups",
     "1"
   ],

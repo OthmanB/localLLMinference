@@ -219,7 +219,7 @@ def test_changed_runtime_inventory_refuses_activation_before_stopping_services(s
 def test_startup_requires_full_expert_residency_even_when_loaded(endpoint, monkeypatch):
     base, state = endpoint
     monkeypatch.setattr(live, 'PRIVATE', base)
-    engine = dict(expert_slots=10240, experts=10240, kv='int8', kv_resident=0,
+    engine = dict(expert_slots=10240, experts=10240, kv='int8', kv_resident=262144,
                   arena_mib=0, batch_slots=4, batch_groups=1, drafting='dflash2')
     state['responses'] = {'/v1/status': json.dumps(live.HEALTH).encode(),
                           '/metrics': json.dumps({'engine': engine}).encode()}
@@ -230,6 +230,53 @@ def test_startup_requires_full_expert_residency_even_when_loaded(endpoint, monke
     state['responses']['/metrics'] = json.dumps({'engine': engine}).encode()
     with pytest.raises(RuntimeError, match='residency'):
         live.backend_checks()
+
+
+@pytest.mark.parametrize('resident', [0, 32768, 65536])
+def test_startup_rejects_wrong_kv_residency_even_when_loaded(endpoint, monkeypatch, resident):
+    base, state = endpoint
+    monkeypatch.setattr(live, 'PRIVATE', base)
+    engine = dict(expert_slots=10240, experts=10240, kv='int8', kv_resident=resident,
+                  arena_mib=0, batch_slots=4, batch_groups=1, drafting='dflash2')
+    state['responses'] = {'/v1/status': json.dumps(live.HEALTH).encode(),
+                          '/metrics': json.dumps({'engine': engine}).encode()}
+    with pytest.raises(RuntimeError, match='residency'):
+        live.backend_checks()
+
+
+@pytest.mark.parametrize(('target', 'followup'), [(128, 256), (515000, 0), (524000, 512)])
+def test_acceptance_rejects_invalid_or_overfull_context_before_dispatch(target, followup):
+    with pytest.raises(ValueError, match='524288'):
+        live.full_acceptance(target_tokens=target, followup_tokens=followup)
+
+
+@pytest.mark.parametrize('state', ['backend', 'gateway', 'legacy_active', 'legacy_enabled'])
+def test_hardware_update_refuses_live_or_boot_conflicting_stack(monkeypatch, state):
+    running = {'backend': deploy.NEW[0], 'gateway': deploy.NEW[1], 'legacy_active': deploy.OLD[0]}
+    monkeypatch.setattr(deploy, 'active', lambda unit: unit == running.get(state))
+    monkeypatch.setattr(deploy, 'enabled', lambda unit: state == 'legacy_enabled' and unit == deploy.OLD[0])
+    monkeypatch.setattr(deploy, 'run', lambda *args, **kwargs: pytest.fail('Refusal must not alter services'))
+    with pytest.raises(RuntimeError, match='requires stopped'):
+        deploy.update_stopped()
+
+
+@pytest.mark.parametrize(('temperature', 'unsafe'), [(80, False), (84, False), (87, False), (88, True)])
+def test_acceptance_respects_a5000_target_and_stops_below_operating_maximum(temperature, unsafe):
+    row = dict(gpus=[dict(temperature_c=temperature), dict(temperature_c=40)],
+               cpu_temperature_c=70, mem_available=128 * 2**30,
+               process_tree_swap=0, process_tree_pss=32 * 2**30)
+    assert live.unsafe_sample(row) is unsafe
+
+
+@pytest.mark.parametrize(('field', 'value'), [('cpu_temperature_c', 85),
+                                           ('mem_available', 63 * 2**30),
+                                           ('process_tree_swap', 1)])
+def test_acceptance_retains_cpu_memory_and_swap_safety_limits(field, value):
+    row = dict(gpus=[dict(temperature_c=40), dict(temperature_c=40)],
+               cpu_temperature_c=70, mem_available=128 * 2**30,
+               process_tree_swap=0, process_tree_pss=32 * 2**30)
+    row[field] = value
+    assert live.unsafe_sample(row) is True
 
 
 @pytest.fixture

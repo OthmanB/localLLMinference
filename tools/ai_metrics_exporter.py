@@ -10,6 +10,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import math
 import re
 import subprocess
 import threading
@@ -51,12 +52,12 @@ MODEL_METRIC_DEFINITIONS = {
     "ai_model_prompt_tokens_total": ("Prompt tokens processed by the runtime since process start, excluding cached prompt tokens.", "counter"),
     "ai_model_cached_prompt_tokens_total": ("Prompt tokens reused from the runtime prefix cache since process start.", "counter"),
     "ai_model_completion_tokens_total": ("Completion tokens since process start.", "counter"),
-    "ai_model_request_p95_seconds": ("Request p95 duration.", "gauge"),
-    "ai_model_ttft_seconds": ("Mean time to first token.", "gauge"),
-    "ai_model_vram_bytes": ("Model process GPU allocation.", "gauge"),
-    "ai_model_context_tokens": ("Configured model context capacity.", "gauge"),
-    "ai_model_kv_capacity_tokens": ("Allocated KV capacity.", "gauge"),
-    "ai_model_kv_used_tokens": ("Currently used KV tokens.", "gauge"),
+    "ai_model_request_p95_seconds": ("Request p95 duration; Strata uses retained successful requests from the current engine generation.", "gauge"),
+    "ai_model_ttft_seconds": ("Mean backend time to first token, including engine queue and prefill.", "gauge"),
+    "ai_model_vram_bytes": ("Model process GPU allocation, excluding unrelated GPU processes.", "gauge"),
+    "ai_model_context_tokens": ("Configured model context capacity per request.", "gauge"),
+    "ai_model_kv_capacity_tokens": ("Logical KV token capacity across serving slots.", "gauge"),
+    "ai_model_kv_used_tokens": ("Logical tokens retained or assigned in observed serving KV slots, not GPU-resident bytes.", "gauge"),
 }
 LLAMA_TO_MODEL_METRICS = {
     "llamacpp:predicted_tokens_seconds": "ai_model_decode_tokens_per_second",
@@ -207,6 +208,8 @@ EXPORTER_METRIC_DEFINITIONS = {
         "gauge",
     ),
     "ai_replica_up": ("Whether the configured backend replica metrics endpoint is reachable.", "gauge"),
+    "ai_backend_stats_up": ("Whether the optional runtime JSON statistics input is available and matches the model.", "gauge"),
+    "ai_backend_process_metrics_up": ("Whether GPU process allocation for the configured systemd service is observed.", "gauge"),
     "ai_backend_cache_observation_info": (
         "Cached-input accounting observation status for a backend.",
         "gauge",
@@ -335,6 +338,12 @@ def validate_backend_metrics_format(backends: Mapping[str, Mapping[str, object]]
                 f"backend {backend_name!r} has unsupported metrics_format {metrics_format!r}; "
                 "only 'strata' is supported"
             )
+        for field in ("stats_url", "systemd_unit"):
+            if field in backend:
+                value = backend[field]
+                if (not isinstance(value, str) or not value
+                        or str(metrics_format).lower() != "strata"):
+                    raise ValueError(f"backend {backend_name!r} {field} requires a non-empty string and metrics_format='strata'")
 
 
 def validate_backend_health(backends: Mapping[str, Mapping[str, object]]) -> None:
@@ -652,6 +661,14 @@ def _number(value: object) -> float:
         return 0.0
 
 
+def _optional_number(value: object) -> float | None:
+    """Keep unknown JSON observations distinct from an observed zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 def parse_vllm_metrics(
     text: str,
     labels: Mapping[str, str],
@@ -768,6 +785,76 @@ def parse_strata_metrics(
     return output, observation
 
 
+def parse_strata_stats(
+    stats: Mapping[str, object],
+    labels: Mapping[str, str],
+    comments_seen: set[str],
+) -> list[str]:
+    """Normalize context, visible-slot occupancy, and retained request latency."""
+    engine = stats.get("engine")
+    if not isinstance(engine, Mapping) or engine.get("model") != labels["model"]:
+        raise ValueError("Strata statistics do not match the configured model")
+    context = _optional_number(engine.get("context", engine.get("max_context")))
+    if context is None or context <= 0:
+        raise ValueError("Strata statistics have no valid context capacity")
+    live = stats.get("live")
+    live = live if isinstance(live, Mapping) else {}
+    parallel = _optional_number(engine.get("batch_slots", live.get("parallel", 1)))
+    slots = max(1, int(parallel or 0))
+    values = {
+        "ai_model_context_tokens": context,
+        "ai_model_kv_capacity_tokens": context * slots,
+    }
+    visible_slots = live.get("slots")
+    if isinstance(visible_slots, list) and len(visible_slots) == slots:
+        used = 0.0
+        for slot in visible_slots:
+            if not isinstance(slot, Mapping):
+                break
+            if slot.get("state") == "idle":
+                occupied = _optional_number(slot.get("held_tokens"))
+            else:
+                prompt = _optional_number(slot.get("prompt_tokens"))
+                generated = _optional_number(slot.get("generated"))
+                occupied = prompt + generated if prompt is not None and generated is not None else None
+            if occupied is None:
+                break
+            used += occupied
+        else:
+            values["ai_model_kv_used_tokens"] = used
+    elif slots == 1 and live.get("state") in ("reading", "generating"):
+        prompt = _optional_number(live.get("prompt_tokens"))
+        generated = _optional_number(live.get("generated"))
+        if prompt is not None and generated is not None:
+            values["ai_model_kv_used_tokens"] = prompt + generated
+
+    durations: list[float] = []
+    ttft_sum, ttft_count = 0.0, 0
+    requests = stats.get("requests")
+    if isinstance(requests, list):
+        for request in requests:
+            if (not isinstance(request, Mapping) or request.get("gen") != engine.get("gen")
+                    or request.get("finish") not in ("stop", "length", "tool_calls")):
+                continue
+            duration = _optional_number(request.get("duration_s"))
+            if duration is not None:
+                durations.append(duration)
+            ttft = _optional_number(request.get("first_engine_token_s"))
+            if ttft is not None:
+                ttft_sum += ttft
+                ttft_count += 1
+    if durations:
+        durations.sort()
+        values["ai_model_request_p95_seconds"] = durations[math.ceil(0.95 * len(durations)) - 1]
+    if ttft_count:
+        values["ai_model_ttft_seconds"] = ttft_sum / ttft_count
+    output: list[str] = []
+    add_model_metric_definitions(output, list(values), comments_seen)
+    encoded_labels = add_labels(None, {**labels, "runtime": "strata"})
+    output.extend(f"{name}{encoded_labels} {value}" for name, value in values.items())
+    return output
+
+
 def parse_freetoken_stats(
     stats: Mapping[str, object],
     labels: Mapping[str, str],
@@ -844,6 +931,30 @@ def read_nvidia_gpus() -> list[dict[str, object]]:
             }
         )
     return gpus
+
+
+def read_nvidia_process_memory() -> dict[tuple[str, int], float]:
+    """Read actual CUDA process allocation once for all configured backends."""
+    rows = csv.reader(subprocess.check_output(
+        ["/usr/bin/nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_gpu_memory",
+         "--format=csv,noheader,nounits"],
+        text=True, timeout=5,
+    ).splitlines())
+    memory = {}
+    for pid, uuid, used_mib in rows:
+        memory[(uuid.strip(), int(pid))] = float(used_mib) * 1024 * 1024
+    return memory
+
+
+def read_systemd_unit_pids(unit: str) -> set[int]:
+    group = subprocess.check_output(
+        ["/usr/bin/systemctl", "show", unit, "--property=ControlGroup", "--value"],
+        text=True, timeout=5,
+    ).strip()
+    if not group.startswith("/") or group == "/":
+        raise ValueError("model service has no dedicated cgroup")
+    path = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.procs"
+    return {int(pid) for pid in path.read_text().split()}
 
 
 def nvidia_metrics(
@@ -1030,6 +1141,13 @@ class MetricsState:
         except (OSError, subprocess.CalledProcessError, ValueError):
             pass
 
+        process_memory = None
+        if nvidia_ok and any(backend.get("systemd_unit") for backend in self.backends.values()):
+            try:
+                process_memory = read_nvidia_process_memory()
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+
         model_observations: dict[str, dict[str, object]] = {}
         for backend_name, backend in self.backends.items():
             model = str(backend["model"])
@@ -1079,6 +1197,37 @@ class MetricsState:
                         cached_mode,
                     )
                 lines.extend(parsed)
+                if str(backend.get("metrics_format", "")).lower() == "strata":
+                    backend_labels = {"backend": backend_name, "model": model}
+                    if backend.get("stats_url"):
+                        stats_up = 0
+                        try:
+                            lines.extend(parse_strata_stats(
+                                fetch_json(str(backend["stats_url"])), primary_labels, comments_seen
+                            ))
+                            stats_up = 1
+                        except (OSError, ValueError):
+                            pass
+                        lines.append(f"ai_backend_stats_up{add_labels(None, backend_labels)} {stats_up}")
+                    if backend.get("systemd_unit"):
+                        process_up = 0
+                        try:
+                            if process_memory is None or any(gpu not in gpu_info for gpu in gpus):
+                                raise ValueError("GPU process allocation is unavailable")
+                            pids = read_systemd_unit_pids(str(backend["systemd_unit"]))
+                            allocation = dict.fromkeys(gpu_uuids.values(), 0.0)
+                            for (uuid, pid), used in process_memory.items():
+                                if pid in pids and uuid in allocation:
+                                    allocation[uuid] += used
+                            add_model_metric_definitions(lines, ["ai_model_vram_bytes"], comments_seen)
+                            for gpu in gpus:
+                                label_values = {**primary_labels, "gpu": gpu, "gpu_uuid": gpu_uuids[gpu],
+                                                "runtime": "strata"}
+                                lines.append(f"ai_model_vram_bytes{add_labels(None, label_values)} {allocation[gpu_uuids[gpu]]}")
+                            process_up = 1
+                        except (OSError, subprocess.SubprocessError, ValueError):
+                            pass
+                        lines.append(f"ai_backend_process_metrics_up{add_labels(None, backend_labels)} {process_up}")
                 backend_up = 1
                 for gpu in gpus:
                     label_values = {
