@@ -92,8 +92,13 @@ user_systemctl() { runuser -u "$SERVICE_USER" -- env XDG_RUNTIME_DIR="/run/user/
 
 routing_changed=0
 rollback() {
+    local status=$1 line=$2
+    # An inherited ERR in a command substitution must not roll back the
+    # system from a subshell; the failing top-level assignment handles it.
+    if (( BASH_SUBSHELL > 0 )); then return "$status"; fi
     trap - ERR INT TERM
     set +e
+    printf 'Cutover error at line %s (status %s); restoring previous profile.\n' "$line" "$status" >&2
     systemctl disable --now "$NEW"
     if (( routing_changed )); then
         for unit in "$GATEWAY" "$EXPORTER"; do
@@ -114,7 +119,9 @@ rollback() {
     printf 'Cutover failed; restoration of the legacy profile was attempted. Backup: %s\n' "$backup" >&2
     exit 1
 }
-trap rollback ERR INT TERM
+trap 'rollback "$?" "$LINENO"' ERR
+trap 'rollback 130 "$LINENO"' INT
+trap 'rollback 143 "$LINENO"' TERM
 
 install -m 0644 "$backup/config.json" "$CONFIG"
 install -m 0644 "$backup/$NEW" "$SYS/$NEW"
@@ -149,6 +156,11 @@ systemctl restart "$GATEWAY" "$EXPORTER"
 verify --wait 0 --gateway-env "$AUTH_ENV"
 systemctl disable "$OLD" "$FLASH"
 systemctl enable "$NEW"
-[[ $(systemctl show "$OLD" -p ActiveState --value) == inactive && $(systemctl is-enabled "$OLD") == disabled ]]
+old_active=$(systemctl show "$OLD" -p ActiveState --value)
+old_enabled=$(systemctl show "$OLD" -p UnitFileState --value)
+flash_enabled=$(systemctl show "$FLASH" -p UnitFileState --value)
+new_enabled=$(systemctl show "$NEW" -p UnitFileState --value)
+[[ $old_active == inactive && $old_enabled == disabled && $flash_enabled == disabled && $new_enabled == enabled ]]
+systemctl is-active --quiet "$NEW"
 trap - ERR INT TERM
 printf 'Configuration B is live; the GPU 2 backend and Flash-Next are disabled. Backup: %s\n' "$backup"
