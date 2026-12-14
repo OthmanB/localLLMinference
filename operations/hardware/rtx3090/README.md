@@ -33,6 +33,8 @@ The installer briefly interrupts the loopback backend while it moves port `8081`
 
 The gateway token and client configuration do not change. The installer checks the actual GPU placement, context, DFlash2 and expert residency, then tests the explicit ID and three simultaneous pooled requests through the authenticated gateway. It disables the GPU 2 and Flash-Next units only after acceptance, and attempts to restore the previous profile if the cutover fails. The installer prints the backup directory. The old GPU 2 unit and model assets are kept for rollback.
 
+Production acceptance passed on the RTX 3090 host: `8081` reported three 524,288-token slots and both legacy model IDs; the authenticated gateway on `8088` served the explicit ID and three simultaneous pooled requests. An unauthenticated model listing returned 401. The new unit was active and enabled, the former GPU 2 unit and Flash-Next were inactive and disabled, and GPU 2 returned to 1 MiB of VRAM use. This was a live cutover check, not a reboot test.
+
 To repeat the API acceptance on an installed profile, run as an operator with access to the existing gateway environment file:
 
 ```sh
